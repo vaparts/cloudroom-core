@@ -1,0 +1,549 @@
+//! Google's Antigravity CLI over ACP. Sessions are individual SQLite databases.
+use super::{Handle, Kind, Model, Resume, command as child_command, cursor, files};
+use crate::{
+    config::{Config, HarnessConfig},
+    workspace::storage::Guard,
+};
+use serde_json::json;
+use std::{
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::Command;
+
+pub(crate) const LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const SIGN_IN: &str =
+    "Sign in with Google or enter a Gemini API key to use Antigravity in Cloud.";
+const KEY: &str = "cloudroom-api-key";
+
+fn awaits_install(profile: &HarnessConfig) -> bool {
+    std::fs::read_link(&profile.binary).ok().as_deref()
+        == Some(Path::new("/usr/local/lib/cloudroom/antigravity.sh"))
+}
+
+pub(super) async fn prepare(config: &Config, storage: &Guard) -> io::Result<()> {
+    if let Some(profile) = config.harnesses.get(&Kind::Antigravity)
+        && awaits_install(profile)
+    {
+        let mut command = child_command(&profile.binary, config);
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, _workload) = storage.spawn_writer(&mut command)?;
+        if !child.wait().await?.success() {
+            return Err(io::Error::other(
+                "Antigravity could not install in this sandbox. Retry the thread.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn database(home: &Path, id: &str) -> PathBuf {
+    home.join("conversations").join(format!("{id}.db"))
+}
+
+pub(super) const AGY: cursor::Flavor = cursor::Flavor {
+    harness: "antigravity",
+    name: "Antigravity",
+    native_path: database,
+    valid_id: cursor::valid_id,
+    capture: false,
+    replay: false,
+    notices: &[],
+    explain_stops: true,
+    cumulative_text: false,
+    empty_turn: Some("Antigravity ended the turn without a reply."),
+};
+
+/// How Core's error for Antigravity's quota notice starts. The parent's notice keys on it, never on quoted text.
+pub(crate) const QUOTA_USED_UP: &str = "Antigravity's quota is used up (not Cloudroom's).";
+
+/// Antigravity's quota notices (agy 1.5.14+), each a heading and the sentences it may add before "Resets in …".
+const QUOTA_NOTICES: &[(&str, &str)] = &[
+    (
+        "Individual quota reached.",
+        "Please upgrade your subscription to increase your limits.",
+    ),
+    (
+        "Third-party quota reached.",
+        "Please switch to Gemini models or upgrade your subscription to increase your limits.",
+    ),
+];
+
+/// Antigravity reports its used-up quota as its whole reply ("⚠ Individual quota reached. Please upgrade your
+/// subscription to increase your limits. Resets in 124h22m23s."), not as an error (#2598). The turn's error for
+/// exactly that reply; None for any other. Core schedules no resume: a new Antigravity login doesn't continue a
+/// thread, so the parent resends the task.
+pub(super) fn quota_error(reply: &str) -> Option<String> {
+    let said = reply.trim().trim_start_matches('⚠').trim_start();
+    let rest = QUOTA_NOTICES.iter().find_map(|(heading, advice)| {
+        let rest = said.strip_prefix(heading.trim_end_matches('.'))?;
+        let rest = rest.strip_prefix('.').unwrap_or(rest).trim_start();
+        Some(rest.strip_prefix(advice).unwrap_or(rest).trim_start())
+    })?;
+    let mut when = String::new();
+    if !rest.is_empty() {
+        let reset = rest.strip_prefix("Resets in ")?;
+        let reset = reset.strip_suffix('.').unwrap_or(reset);
+        // Only a duration ends the notice; any other word makes it a real reply.
+        if !reset
+            .chars()
+            .all(|c| c.is_ascii_digit() || " dhms".contains(c))
+        {
+            return None;
+        }
+        // An unreadable duration only loses the clock time. Past a day, the time alone would mislead.
+        if let Some(seconds) = duration(reset).filter(|s| *s < 86_400) {
+            let minutes = (crate::observability::now_ms() / 1000 + seconds) / 60 % 1440;
+            when = format!(", at {:02}:{:02} UTC", minutes / 60, minutes % 60);
+        }
+    }
+    Some(format!(
+        "{QUOTA_USED_UP} Resend the task after it resets{when}. Antigravity said: {said}"
+    ))
+}
+
+/// Real `agy acp` compaction ends silently (`end_turn`, no text). A quota notice or an empty-chat reply means nothing
+/// was compacted.
+pub(super) fn compaction_rejected(reply: &str) -> bool {
+    let text = reply.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if quota_error(text).is_some() {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "nothing to compact",
+        "no history to compact",
+        "no conversation history to compact",
+        "no prior history to compact",
+        "no previous history to compact",
+        "no messages to compact",
+        "not compacted",
+        "compaction failed",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// Seconds in a duration like "124h22m23s", "1h 24m" or "0s".
+fn duration(text: &str) -> Option<u64> {
+    let (mut seconds, mut number) = (0u64, None::<u64>);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        let unit = match c {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => {
+                let digit = u64::from(c.to_digit(10)?);
+                number = Some(number.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+                continue;
+            }
+        };
+        seconds = number.take()?.saturating_mul(unit).saturating_add(seconds);
+    }
+    (number.is_none() && !text.trim().is_empty()).then_some(seconds)
+}
+
+fn cli(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
+    let mut command = child_command(&profile.binary, config);
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+    // Only this harness receives the saved key. Core opens agent-owned files without following links.
+    match files::open(
+        &config.account_home,
+        &profile.home.join(KEY),
+        config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid)),
+    ) {
+        Ok(file) => {
+            let mut key = String::new();
+            file.take(4097).read_to_string(&mut key)?;
+            if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(io::Error::other("Invalid saved Antigravity key"));
+            }
+            command.env("GEMINI_API_KEY", key);
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(command)
+}
+
+pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
+    let mut command = cli(config, profile)?;
+    command.args([
+        "acp",
+        "--dangerously-skip-permissions",
+        "--disable-telemetry",
+    ]);
+    Ok(command)
+}
+
+pub(super) async fn start(handle: &Handle) -> io::Result<String> {
+    cursor::initialize(handle, "Antigravity").await?;
+    let mut params = json!({"cwd":handle.repository,"mcpServers":[]});
+    let method = match &handle.resume {
+        Some(saved) => {
+            params["sessionId"] = json!(saved.id);
+            "session/resume"
+        }
+        None => "session/new",
+    };
+    let (id, mut session) = cursor::attach(handle, "Antigravity", method, params)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("Authentication required") {
+                io::Error::new(io::ErrorKind::PermissionDenied, SIGN_IN)
+            } else {
+                e
+            }
+        })?;
+    *handle.acp_config.lock().unwrap() = session.clone();
+    let model = handle.profile.model.as_str();
+    if model != "default" && cursor::option_value(&session, "model") != Some(model) {
+        if !cursor::offers(&session, "model", model) {
+            return Err(io::Error::other(
+                "Antigravity no longer offers the selected model.",
+            ));
+        }
+        session = set_option(handle, &id, "model", model).await?;
+    }
+    // New sessions default to high. A level the model lacks keeps Antigravity's default, like fx, so a saved one
+    // never blocks a resume.
+    let requested = handle
+        .reasoning
+        .as_deref()
+        .or_else(|| handle.resume.is_none().then_some("high"));
+    if let Some(level) = requested.filter(|level| cursor::offers(&session, "thought_level", level))
+        && cursor::option_value(&session, "thought_level") != Some(level)
+    {
+        set_option(handle, &id, "thought_level", level).await?;
+    }
+    Ok(id)
+}
+
+/// Switches to the turn's effort before the prompt, when it changed and the model offers it (like fx).
+pub(super) async fn prepare_turn(handle: &Handle) -> io::Result<()> {
+    let Some(level) = handle.reasoning.as_deref() else {
+        return Ok(());
+    };
+    let change = {
+        let state = handle.acp_config.lock().unwrap();
+        cursor::offers(&state, "thought_level", level)
+            && cursor::option_value(&state, "thought_level") != Some(level)
+    };
+    if change {
+        set_option(handle, &handle.native()?, "thought_level", level).await?;
+    }
+    Ok(())
+}
+
+async fn set_option(
+    handle: &Handle,
+    session: &str,
+    option: &str,
+    value: &str,
+) -> io::Result<serde_json::Value> {
+    let state = handle
+        .call(
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":option,"value":value}),
+        )
+        .await?;
+    if cursor::option_value(&state, option) != Some(value) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Antigravity did not accept {option} {value}"),
+        ));
+    }
+    *handle.acp_config.lock().unwrap() = state.clone();
+    Ok(state)
+}
+
+fn missing_hosted_login(config: &Config, profile: &HarnessConfig) -> bool {
+    profile.home.join(".cloudroom-managed").is_file()
+        && !profile.home.join(KEY).is_file()
+        && !profile.home.join("antigravity-oauth-token").is_file()
+        && !std::fs::read_to_string(config.state_dir.join("environment"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| {
+                line.strip_prefix("GEMINI_API_KEY=")
+                    .is_some_and(|value| !value.is_empty())
+            })
+}
+
+pub(crate) fn needs_login(config: &Config) -> bool {
+    config
+        .harnesses
+        .get(&Kind::Antigravity)
+        .is_some_and(|profile| missing_hosted_login(config, profile))
+}
+
+/// Only our own sign-in error, never an OS permission error such as an `agy` that can't run (#2634).
+pub(crate) fn signed_out(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.to_string() == SIGN_IN
+}
+
+pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<Model>> {
+    let profile = config
+        .harnesses
+        .get(&Kind::Antigravity)
+        .ok_or_else(|| io::Error::other("Antigravity is unavailable"))?;
+    if missing_hosted_login(config, profile) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, SIGN_IN));
+    }
+    // The hosted sign-in probes ACP itself. This also avoids starting a CLI on each dashboard read.
+    let identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
+    let cache = profile.home.join("cloudroom-models");
+    if cache.is_file() {
+        let mut text = String::new();
+        files::open(&config.account_home, &cache, identity)?
+            .take(65537)
+            .read_to_string(&mut text)?;
+        if text.len() > 65536 {
+            return Err(io::Error::other("Invalid Antigravity model list"));
+        }
+        let models: Vec<_> = text
+            .lines()
+            .filter_map(|row| {
+                let mut columns = row.split('\t');
+                let model = columns.next()?;
+                let _label = columns.next()?;
+                let levels = columns
+                    .next()?
+                    .split(',')
+                    .filter(|level| LEVELS.contains(level))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                (!model.is_empty() && !levels.is_empty()).then(|| Model {
+                    model: model.to_owned(),
+                    reasoning_levels: levels,
+                    service_tiers: vec![],
+                })
+            })
+            .collect();
+        if !models.is_empty() {
+            return Ok(models);
+        }
+    }
+    // Merely listing the sandbox's agents must never download an unused CLI on an older image.
+    if awaits_install(profile) {
+        return Err(io::Error::other("Antigravity installs on first use"));
+    }
+    let text = cli_models(config, profile, storage).await?;
+    let ids: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(id, _)| id.trim()))
+        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.contains(char::is_whitespace))
+        .collect();
+    let mut result: Vec<Model> = Vec::new();
+    for id in &ids {
+        // The CLI lists concrete variants. ACP keeps a lone variant's full ID (e.g. gpt-oss-120b-medium).
+        let (family, level) = id
+            .rsplit_once('-')
+            .filter(|(_, level)| LEVELS.contains(level))
+            .map_or((*id, "none"), |(base, level)| {
+                let grouped = ids.iter().any(|other| {
+                    other != id
+                        && other
+                            .rsplit_once('-')
+                            .is_some_and(|(name, l)| name == base && LEVELS.contains(&l))
+                });
+                (if grouped { base } else { *id }, level)
+            });
+        if let Some(entry) = result.iter_mut().find(|entry| entry.model == family) {
+            if !entry.reasoning_levels.iter().any(|e| e == level) {
+                entry.reasoning_levels.push(level.into());
+            }
+        } else {
+            result.push(Model {
+                model: family.into(),
+                reasoning_levels: vec![level.into()],
+                service_tiers: vec![],
+            });
+        }
+    }
+    if result.is_empty() {
+        return Err(io::Error::other("Antigravity returned no models"));
+    }
+    Ok(result)
+}
+
+async fn cli_models(
+    config: &Config,
+    profile: &HarnessConfig,
+    storage: &Guard,
+) -> io::Result<String> {
+    let mut command = cli(config, profile)?;
+    command
+        .arg("models")
+        .current_dir(&config.account_home)
+        .stdin(Stdio::null());
+    let (child, _workload) = storage.spawn_writer(&mut command)?;
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .map_err(|_| io::Error::other("Antigravity model lookup timed out"))??;
+    if !output.status.success() {
+        let signed_out = [&output.stderr, &output.stdout].iter().any(|v| {
+            let message = String::from_utf8_lossy(v).to_lowercase();
+            [
+                "please sign in",
+                "authentication required",
+                "not logged in",
+                "invalid_grant",
+                "token has been expired or revoked",
+            ]
+            .iter()
+            .any(|cause| message.contains(cause))
+        });
+        return Err(if signed_out {
+            io::Error::new(io::ErrorKind::PermissionDenied, SIGN_IN)
+        } else {
+            io::Error::other("Antigravity could not list models")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub(super) fn validate(
+    profile: &HarnessConfig,
+    saved: &Resume,
+    identity: files::Identity,
+) -> io::Result<()> {
+    if !cursor::valid_id(&saved.id) || saved.path != database(&profile.home, &saved.id) {
+        return Err(io::Error::other(
+            "Antigravity session path does not match its ID",
+        ));
+    }
+    files::open(&profile.home, &saved.path, identity).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Adapter, Event, Progress, cursor};
+    use serde_json::{Value, json};
+    use std::io::{Error, ErrorKind};
+
+    /// One recorded-shape Antigravity ACP turn of message chunks, or "tool:" calls: its status, error, and
+    /// Core's usage-limit record.
+    fn turn(chunks: &[&str]) -> (String, String, Value) {
+        let home = crate::config::HarnessConfig {
+            binary: "agy".into(),
+            home: "/nonexistent".into(),
+            model: "default".into(),
+            provider: None,
+        };
+        let mut acp = cursor::Protocol::new(&home, None, super::AGY);
+        let id = "00000000-0000-4000-8000-000000000000";
+        let mut frames = vec![json!({"id":1,"result":{"sessionId":id}})];
+        frames.extend(chunks.iter().map(|text| {
+            let update = match text.strip_prefix("tool:") {
+                Some(tool) => json!({"sessionUpdate":"tool_call","toolCallId":tool,"status":"completed"}),
+                None => json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+            };
+            json!({"method":"session/update","params":{"sessionId":id,"update":update}})
+        }));
+        frames.push(json!({"id":2,"result":{"stopReason":"end_turn"}}));
+        let mut state = Progress {
+            request: Some("r".into()),
+            ..Progress::default()
+        };
+        let mut limit = Value::Null;
+        acp.encode(1, "session/new", json!({}), None);
+        for (i, frame) in frames.iter().enumerate() {
+            if i == 1 {
+                acp.encode(2, "session/prompt", json!({}), Some("r"));
+            }
+            for event in acp.receive(frame, frame.to_string(), &mut state).unwrap() {
+                if let Event::Record {
+                    kind: "usage_limited",
+                    data,
+                    ..
+                } = event
+                {
+                    limit = data;
+                }
+            }
+        }
+        let Some(Event::Finished { status, error, .. }) = acp.capture().unwrap().pop() else {
+            panic!("the turn did not end")
+        };
+        (status, error.unwrap_or_default(), limit)
+    }
+
+    #[test]
+    fn only_a_quota_notice_fails_the_turn_and_asks_for_a_resend() {
+        let upgrade = "Please upgrade your subscription to increase your limits.";
+        let (status, error, limit) = turn(&[
+            "\n⚠ Individual quota",
+            &format!(" reached. {upgrade} Resets in 1h24m24s.\n"),
+        ]);
+        assert_eq!((status.as_str(), limit), ("failed", Value::Null));
+        assert!(
+            error.starts_with(super::QUOTA_USED_UP) && !error.contains(crate::runtime::PLAN_LIMIT)
+        );
+        assert!(error.contains("resets, at ") && error.ends_with(&format!(" UTC. Antigravity said: Individual quota reached. {upgrade} Resets in 1h24m24s.")));
+        // The real shapes: a line break before the reset, the third-party notice, spaced or zero durations.
+        for (reply, clock) in [
+            (format!("⚠ Individual quota reached. {upgrade}\nResets in 143h57m55s."), false),
+            ("⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h22m19s.".into(), true),
+            ("Individual quota reached. Resets in 1h 24m.".into(), true),
+            ("Individual quota reached. Resets in 0s.".into(), true),
+            ("Individual quota reached. Resets in 5.".into(), false),
+        ] {
+            let (status, error, _) = turn(&[&reply]);
+            assert_eq!((status.as_str(), error.contains("resets, at ")), ("failed", clock), "{reply}");
+        }
+
+        let plain = "Antigravity's quota is used up (not Cloudroom's). Resend the task after it resets. Antigravity said: Individual quota reached.";
+        assert_eq!(
+            turn(&["Individual quota reached."]),
+            ("failed".into(), plain.into(), Value::Null)
+        );
+
+        // The notice is the turn's whole output only; after other text or a tool, the turn did work.
+        let read = [
+            "I'll read the fixture.",
+            "tool:t1",
+            "Individual quota reached. Resets in 2m.",
+        ];
+        assert_eq!(
+            turn(&read),
+            ("completed".into(), String::new(), Value::Null)
+        );
+        assert_eq!(turn(&read[1..]).0, "completed");
+
+        for reply in [
+            "It said: ⚠ Individual quota reached. Resets in 2m.",
+            "Individual quota reached. Resets in 2m. Then I finished the migration and the tests pass.",
+            "Individual quota reached earlier, so I retried.\nResets in 2m.",
+            "Individual quota reached earlier. I finished the migration. Resets in 2m.",
+            "Individual quota reached. Resets in 2m. Done.",
+            "Individual quota reached. Resets in 2m, and I finished the report.",
+            "Individual quota reached. Resets in a moment.",
+            "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2m. Done.",
+        ] {
+            assert_eq!(
+                turn(&[reply]),
+                ("completed".into(), String::new(), Value::Null)
+            );
+        }
+    }
+
+    // #2634: a non-executable `agy` (EACCES) once read as a missing login.
+    #[test]
+    fn only_our_sign_in_error_means_signed_out() {
+        let ours = Error::new(ErrorKind::PermissionDenied, super::SIGN_IN);
+        assert!(super::signed_out(&ours));
+        assert!(!super::signed_out(&Error::from_raw_os_error(13)));
+        assert!(!super::signed_out(&Error::other(super::SIGN_IN)));
+    }
+}

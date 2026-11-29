@@ -1,0 +1,521 @@
+import {
+  chmod,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { join } from "node:path";
+import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
+
+// browser-harness for Local threads (ADR 0190). Agents run `browser-harness` exactly as upstream
+// documents. The first run installs a pinned copy into Cloudroom's data folder; every run drives the
+// user's own browser with telemetry and update checks off. Kept free of `${` and backslashes so the
+// template literal is the script verbatim.
+const SHIM = `#!/bin/sh
+# Written by the Cloudroom host daemon (ADR 0190); edits are overwritten.
+set -e
+version=0.1.13
+uv_version=0.13.4
+home=$(cd "$(dirname "$0")/.." && pwd)/browser-harness
+venv="$home/$version"
+export BH_TELEMETRY=0 BH_UPDATE_CHECK=0
+
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+
+if [ ! -f "$venv/.ready" ]; then
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) target=aarch64-apple-darwin sum=e0b1d4743ce64c55d9f0f4a444afa6b81125680070ee04e853fcd0f6c1ebf8f1 ;;
+    Darwin-x86_64) target=x86_64-apple-darwin sum=7be2dcd316122f4b3e5a0a7889f6248266c14425374e105ff7dc9779184603a6 ;;
+    Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu sum=1ae72b4718729e2ccc4f1ae2c6d1e531ca8467800e0546e9130b3886023a60ab ;;
+    Linux-x86_64) target=x86_64-unknown-linux-gnu sum=2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f ;;
+    *) echo "browser-harness: $(uname -sm) is not supported" >&2; exit 1 ;;
+  esac
+  mkdir -p "$home"
+  # One installer at a time; a lock left by a killed install expires after 10 minutes.
+  find "$home" -maxdepth 1 -name install.lock -mmin +10 -exec rmdir {} + 2>/dev/null || true
+  until mkdir "$home/install.lock" 2>/dev/null; do sleep 1; done
+  # uv runs from this download outside any sandbox, so it stays in the data folder, never the OS temp folder, which
+  # Read-only Mac commands and sandboxed agents can change. A stopped install removes it too.
+  tmp=$(mktemp -d "$home/install.XXXXXX")
+  trap 'rm -rf "$tmp"; rmdir "$home/install.lock" 2>/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ ! -f "$venv/.ready" ]; then
+    echo "browser-harness: installing $version (first use only)..." >&2
+    curl -fsSL --proto '=https' "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$target.tar.gz" -o "$tmp/uv.tgz"
+    [ "$(sha256 "$tmp/uv.tgz")" = "$sum" ] || { echo 'browser-harness: uv checksum mismatch' >&2; exit 1; }
+    tar -xzf "$tmp/uv.tgz" -C "$tmp"
+    export UV_PYTHON_INSTALL_DIR="$home/python" UV_CACHE_DIR="$home/cache" UV_PYTHON_PREFERENCE=only-managed UV_NO_CONFIG=1
+    rm -rf "$venv"
+    "$tmp/uv-$target/uv" venv --quiet --python 3.12 "$venv"
+    "$tmp/uv-$target/uv" pip install --quiet --python "$venv/bin/python" "browser-harness==$version"
+    for old in "$home"/0.*; do [ "$old" = "$venv" ] || rm -rf "$old"; done
+    touch "$venv/.ready"
+  fi
+  rm -rf "$tmp"; rmdir "$home/install.lock"; trap - EXIT HUP INT TERM
+fi
+
+# 0.1.13 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
+py="$venv/lib/python3.12/site-packages/browser_harness/daemon.py"
+if [ "$(uname -s)" = Linux ] && ! grep -qs '".config/BraveSoftware/Brave-Browser"' "$py"; then
+  sed -i 's|".config/google-chrome",|".config/google-chrome", ".config/BraveSoftware/Brave-Browser", ".config/BraveSoftware/Brave-Origin",|' "$py" 2>/dev/null || true
+fi
+# 0.1.13 attaches to the first live browser in a fixed list, Chrome first, so a default Brave lost to an
+# open Chrome (#981). Check the profile folder in BH_CLOUDROOM_PREFER_PROFILE first; the order is
+# unchanged without it. Swapped in by rename like run.py; skips itself once a release changes the line.
+if grep -qs '^PROFILES = profile_dirs()$' "$py"; then
+  sed 's|^PROFILES = profile_dirs()$|PROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))|' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
+fi
+# 0.1.13 leaves hidden Local tabs unfocused, so Chromium pauses frames and times out screenshots/input behind the
+# user's active tab or window (#1962 in Cloud; browser-harness #882). Turn on focus emulation on each active session
+# and turn it off on the previous session when switching tabs, without raising the window. Swapped in by rename.
+if [ -f "$py" ] && ! grep -qsF 'Cloudroom (focus emulation)' "$py"; then
+  "$venv/bin/python" -I - "$py" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+enable_old = '        await asyncio.gather(*(enable_one(d) for d in ("Page", "DOM", "Runtime", "Network")))'
+enable_new = '''        # Cloudroom (focus emulation): keep hidden tabs painting and taking input without raising the window.
+        # Omit Runtime.enable: nothing listens to Runtime.* events, Runtime.evaluate works without it, and enabling it leaks to bot detectors.
+        await asyncio.gather(
+            *(enable_one(d) for d in ("Page", "DOM", "Network")),
+            _silent(asyncio.wait_for(
+                self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=session_id),
+                timeout=4,
+            )),
+        )'''
+old_tab = '                tasks.append(disable_old())'
+old_tab_new = '''                tasks.append(disable_old())
+                tasks.append(_silent(asyncio.wait_for(
+                    self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": False}, session_id=old_session),
+                    timeout=2,
+                )))'''
+if src.count(enable_old) == 1 and src.count(old_tab) == 1:
+    tmp = f"{path}.tmp{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src.replace(enable_old, enable_new, 1).replace(old_tab, old_tab_new, 1))
+    os.replace(tmp, path)
+PY
+fi
+# Upgrade existing Local installs that already had the focus-emulation patch with Runtime.enable still on.
+if [ -f "$py" ] && grep -qsF '("Page", "DOM", "Runtime", "Network")' "$py"; then
+  sed 's|("Page", "DOM", "Runtime", "Network")|("Page", "DOM", "Network")|g' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
+fi
+# 0.1.13 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
+# or probing ports 9222/9223 (browser-harness #867). Skip locked folders, keep probing fallbacks, and re-raise the
+# saved PermissionError only if nothing connected and the preferred browser or every browser was locked, so the
+# Full Disk Access hint (#1115) still fires. Swapped in by rename; skips itself once upstream fixes it.
+if [ -f "$py" ] && ! grep -qsF 'Cloudroom (TCC PermissionError)' "$py"; then
+  "$venv/bin/python" -I - "$py" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+ws_old = '''        except (FileNotFoundError, NotADirectoryError):
+            continue
+        port = active[0].strip() if active else ""'''
+ws_new = '''        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        port = active[0].strip() if active else ""'''
+loop_old = '''    deadline = time.time() + 30
+    next_liveness_check = 0.0
+    while time.time() < deadline:
+        for base in PROFILES:
+            try:
+                active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()
+            except (FileNotFoundError, NotADirectoryError):
+                continue'''
+loop_new = '''    # Cloudroom (TCC PermissionError): skip locked browser folders, keep probing others and 9222/9223.
+    perm_error = None
+    preferred_locked = False
+    pref = os.environ.get("BH_CLOUDROOM_PREFER_PROFILE")
+    deadline = time.time() + 30
+    next_liveness_check = 0.0
+    while time.time() < deadline:
+        for base in PROFILES:
+            try:
+                active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except PermissionError as e:
+                if pref and base.as_posix().endswith("/" + pref):
+                    perm_error = e
+                    preferred_locked = True
+                elif perm_error is None:
+                    perm_error = e
+                continue'''
+live_old = '''        if now >= next_liveness_check:
+            if not supported_browser_running():
+                raise RuntimeError(
+                    "chrome-not-running: no supported Chromium-family browser is running -- start Chrome, then retry"
+                )
+            next_liveness_check = now + 2'''
+live_new = '''        if now >= next_liveness_check:
+            if not supported_browser_running():
+                if perm_error is not None:
+                    break
+                raise RuntimeError(
+                    "chrome-not-running: no supported Chromium-family browser is running -- start Chrome, then retry"
+                )
+            next_liveness_check = now + 2'''
+err_old = '    if remote_debugging_user_enabled() is False:'
+err_new = '''    if perm_error is not None and (preferred_locked or not supported_browser_running()):
+        raise perm_error
+    if remote_debugging_user_enabled() is False:'''
+pairs = ((ws_old, ws_new), (loop_old, loop_new), (live_old, live_new), (err_old, err_new))
+if all(src.count(a) == 1 for a, _ in pairs):
+    for a, b in pairs:
+        src = src.replace(a, b, 1)
+    tmp = f"{path}.tmp{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src)
+    os.replace(tmp, path)
+PY
+fi
+# 0.1.13 reads each request with asyncio's 64 KiB line limit, so bigger ones failed with a broken pipe
+# (upstream PR 377). Raise it to 64 MiB. Skips itself once a release changes the line.
+ipc="$venv/lib/python3.12/site-packages/browser_harness/_ipc.py"
+if grep -qs 'start_unix_server(handler, path=path)' "$ipc"; then
+  sed -i.bak 's|start_unix_server(handler, path=path)|start_unix_server(handler, path=path, limit=1 << 26)|' "$ipc" 2>/dev/null && rm -f "$ipc.bak" || true
+fi
+# 0.1.13 runs snippets in run.py's own globals, so a snippet variable like "time" or "sys" replaced the
+# runner's module and broke every later helper and the error report. Run each snippet in its own module
+# instead, registered in sys.modules so dataclasses and pickling still find it. Swapped in by rename, so a
+# parallel run never finds run.py missing.
+run="$venv/lib/python3.12/site-packages/browser_harness/run.py"
+if grep -qs 'exec(code, globals())' "$run"; then
+  sed 's|exec(code, globals())|snippet = __import__("types").ModuleType("browser_harness_snippet"); snippet.__dict__.update(globals(), __name__=snippet.__name__); sys.modules[snippet.__name__] = snippet; exec(code, snippet.__dict__)|' "$run" > "$run.$$" 2>/dev/null && mv -f "$run.$$" "$run" 2>/dev/null || rm -f "$run.$$"
+fi
+# 0.1.13 press_key sends a printable key's text as a separate char event, so a page that cancels the keydown (a "?"
+# shortcut that opens a search box) still got the character. Put the text on keyDown, as Puppeteer does, so Chromium
+# drops it when the page cancels. Changes nothing unless both lines match; swapped in by rename like run.py.
+helpers="$venv/lib/python3.12/site-packages/browser_harness/helpers.py"
+if grep -qs 'type="char", text=text' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path).read()
+down = '**({} if printable_char or not text else {"text": text})'
+char = '''    if printable_char:
+        cdp("Input.dispatchKeyEvent", type="char", text=text, **{k: v for k, v in base.items() if k != "text"})
+'''
+if src.count(down) == 1 and src.count(char) == 1:
+    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(down, '**({"text": text} if text else {})').replace(char, ""))
+    os.replace(path + ".tmp%d" % os.getpid(), path)
+PY
+fi
+# 0.1.13 switch_tab attaches a new CDP session on every call and the daemon never detaches the old one, so calls on
+# the same tab piled up sessions, and a viewport override set on a dropped one came back after every reload (#1215).
+# Keep the daemon's session when it is already on the requested tab and still answers; anything else attaches as
+# before. Switching between tabs still leaves sessions until upstream fixes it. Swapped in by rename like run.py.
+if grep -qsF '_send({"meta": "set_session", "session_id": sid, "target_id": target_id})' "$helpers" && ! grep -qsF 'Cloudroom (#1215)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path).read()
+attach = '''    sid = cdp("Target.attachToTarget", targetId=target_id, flatten=True)["sessionId"]
+    _send({"meta": "set_session", "session_id": sid, "target_id": target_id})
+'''
+reuse = '''    # Cloudroom (#1215): keep the daemon's live session on this tab instead of attaching another.
+    try:
+        status = _send({"meta": "connection_status"})
+        if status.get("target_id") == target_id and status.get("session_id"):
+            cdp("Runtime.evaluate", session_id=status["session_id"], expression="0")
+            _mark_tab()
+            return status["session_id"]
+    except Exception:
+        pass
+'''
+if src.count(attach) == 1:
+    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(attach, reuse + attach))
+    os.replace(path + ".tmp%d" % os.getpid(), path)
+PY
+fi
+# A JS dialog freezes its tab (beforeunload blocks Page.navigate; any dialog blocks Runtime.evaluate), so calls only timed out
+# (#1233). Name the dialog when the daemon saw one open on this tab; any other timeout is unchanged. Swapped in by rename.
+if ! grep -qsF 'Cloudroom (#1233)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path).read()
+ret = '''    return _send(
+        {"method": method, "params": params, "session_id": session_id},
+        response_timeout=_response_timeout,
+    ).get("result", {})
+'''
+named = '''    try:
+        return _send(
+            {"method": method, "params": params, "session_id": session_id},
+            response_timeout=_response_timeout,
+        ).get("result", {})
+    except _IPCResponseTimeout as e:
+        # Cloudroom (#1233): a JS dialog blocks this tab; say so instead of a bare timeout. Each ask, connect included,
+        # gets 1 s; a missing or empty id on either side is no match.
+        def ask(req):
+            c, token = ipc.connect(NAME, timeout=1)
+            try:
+                return ipc.request(c, token, req)
+            finally:
+                c.close()
+        try:
+            d = {} if session_id else ask({"meta": "pending_dialog"}).get("dialog") or {}
+            frame = d.get("frameId")
+            hit = bool(frame) and frame == ask({"meta": "current_tab"}).get("targetId")
+        except Exception:
+            hit = False
+        if hit:
+            raise _IPCResponseTimeout(f"{e}: a {d.get('type')} dialog is open on this tab and blocks it; answer it with cdp('Page.handleJavaScriptDialog', accept=True) (accept=False stays)") from None
+        raise
+'''
+if src.count(ret) == 1:
+    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(ret, named))
+    os.replace(path + ".tmp%d" % os.getpid(), path)
+PY
+fi
+# 0.1.13 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
+# which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly. Swapped in by rename.
+if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (click approach)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+old = '''    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
+    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)'''
+new = '''    # Cloudroom (click approach): short curved mouseMoved trail + brief press dwell so clicks aren't zero-motion.
+    _rng = __import__("random")
+    _prev = globals().get("_cloudroom_last_mouse")
+    _sx, _sy = _prev if _prev else (max(1.0, x + _rng.uniform(-140, 140)), max(1.0, y + _rng.uniform(-90, 90)))
+    _cx = (_sx + x) / 2 + _rng.uniform(-25, 25)
+    _cy = (_sy + y) / 2 + _rng.uniform(-25, 25)
+    for _i in range(1, 6):
+        _t = _i / 5
+        _u = 1 - _t
+        _mx = max(0.0, round(_u * _u * _sx + 2 * _u * _t * _cx + _t * _t * x, 1)) if _i < 5 else x
+        _my = max(0.0, round(_u * _u * _sy + 2 * _u * _t * _cy + _t * _t * y, 1)) if _i < 5 else y
+        cdp("Input.dispatchMouseEvent", type="mouseMoved", x=_mx, y=_my)
+        time.sleep(_rng.uniform(0.004, 0.010))
+    globals()["_cloudroom_last_mouse"] = (x, y)
+    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
+    time.sleep(_rng.uniform(0.035, 0.065))
+    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)'''
+if src.count(old) == 1:
+    tmp = f"{path}.tmp{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src.replace(old, new, 1))
+    os.replace(tmp, path)
+PY
+fi
+
+# 0.1.13 retries a daemon that exits at startup three times, then reports only "didn't come up", so the
+# daemon's own reason (such as Chrome's remote debugging being off) never reached the agent. Add a fixed
+# hint when the log bytes this start wrote contain a known failure. Log text is never shown, so nothing in
+# it can leak. Runs once and swaps the file in by rename; skips itself once a release changes these lines.
+admin="$venv/lib/python3.12/site-packages/browser_harness/admin.py"
+if grep -qs '^    raise RuntimeError(f"daemon .* come up -- check {ipc.log_path(name or NAME)}")$' "$admin"; then
+  "$venv/bin/python" - "$admin" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+helpers = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
+_CLOUDROOM_HINTS = (
+    ((b"Operation not permitted", b"DevToolsActivePort"), "macOS blocked reading a browser profile folder. Run 'room-cli computer-use setup --browser' so the user can turn on Full Disk Access (System Settings > Privacy & Security > Full Disk Access) and remote debugging, then quit and reopen Cloudroom."),
+    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
+    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open their browser (Chrome, Brave, Edge, Arc, Dia, or Comet), then retry."),
+)
+
+
+def _cloudroom_log_state(name):
+    try:
+        st = ipc.log_path(name or NAME).stat()
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return 0, None
+
+
+def _cloudroom_hint(name, before):
+    """Fixed hint for a known failure in the log bytes written since before, else ""."""
+    try:
+        size, mtime = before
+        log = ipc.log_path(name or NAME)
+        st = log.stat()
+        if (st.st_size, st.st_mtime_ns) == (size, mtime):
+            return ""
+        # The daemon truncates its log when it starts: a log that did not grow was rewritten.
+        start = size if st.st_size > size else 0
+        with open(log, "rb") as f:
+            f.seek(max(start, st.st_size - 65536))
+            data = f.read(65536)
+        for markers, hint in _CLOUDROOM_HINTS:
+            if all(m in data for m in markers):
+                return ". " + hint
+    except Exception:
+        pass
+    return ""
+'''
+nl = chr(10)
+spawn = "                    p = subprocess.Popen("
+final = '    raise RuntimeError(f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")'
+anchors = ("def ensure_daemon(wait=None, name=None, env=None):", spawn, final)
+if all(lines.count(a) == 1 for a in anchors):
+    out = []
+    for line in lines:
+        if line == anchors[0]:
+            out.append(helpers)
+        elif line == spawn:
+            out.append("                    cloudroom_log = _cloudroom_log_state(name)")
+        elif line == final:
+            line = line[:-1] + ' + _cloudroom_hint(name, locals().get("cloudroom_log")))'
+        out.append(line)
+    tmp = f"{path}.{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(nl.join(out) + nl)
+    os.replace(tmp, path)
+PY
+fi
+# Upgrade existing installs whose admin.py already had the older Chrome-only _CLOUDROOM_HINTS (#1115).
+if [ -f "$admin" ] && grep -qsF 'Ask the user to open chrome://inspect/#remote-debugging in Chrome' "$admin"; then
+  "$venv/bin/python" -I - "$admin" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+old = '''_CLOUDROOM_HINTS = (
+    ((b"Operation not permitted", b"DevToolsActivePort"), "macOS blocked reading a browser profile folder. Ask the user to turn on Full Disk Access for Cloudroom (System Settings > Privacy & Security > Full Disk Access), then quit and reopen Cloudroom."),
+    ((b"chrome://inspect/#remote-debugging",), "Chrome is running without remote debugging. Ask the user to open chrome://inspect/#remote-debugging in Chrome and tick 'Allow remote debugging for this browser instance', then retry."),
+    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, then retry."),
+)'''
+new = '''_CLOUDROOM_HINTS = (
+    ((b"Operation not permitted", b"DevToolsActivePort"), "macOS blocked reading a browser profile folder. Run 'room-cli computer-use setup --browser' so the user can turn on Full Disk Access (System Settings > Privacy & Security > Full Disk Access) and remote debugging, then quit and reopen Cloudroom."),
+    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
+    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open their browser (Chrome, Brave, Edge, Arc, Dia, or Comet), then retry."),
+)'''
+if old in src:
+    tmp = f"{path}.{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src.replace(old, new, 1))
+    os.replace(tmp, path)
+PY
+fi
+# 0.1.13 mac-approve sees only English Google Chrome sheets on the current Space, yet its not-found answer said to
+# run it again, so agents looped while the sheet waited elsewhere (#1295). Say to ask the user instead. Swapped in by
+# rename like run.py; skips itself once a release changes the line.
+mac="$venv/lib/python3.12/site-packages/browser_harness/macos.py"
+old='retry the browser command and run .* when the prompt appears'
+if grep -qs "$old" "$mac"; then
+  sed "s|$old|the Allow sheet was not found here: it can be on another Space or desktop, in another language, or in a browser other than Google Chrome. Do not run mac-approve again. Ask the user to switch to the browser and click Allow; the waiting browser command then continues. If they see no prompt, retry the browser command once|" "$mac" > "$mac.$$" 2>/dev/null && mv -f "$mac.$$" "$mac" 2>/dev/null || rm -f "$mac.$$"
+fi
+# Chrome rejects a connection at once, with no popup, while it has no open window (a Mac keeps Chrome running after its
+# last window closes), so every retry failed with 0.1.13's bare "ended before approval" (#1702). Name the fix. Swapped in
+# by rename like run.py; skips itself once a release changes the line.
+old='^                    "browser-harness did not retry or create another connection[.]"$'
+new='                    "browser-harness did not retry or create another connection. Chrome rejects the connection at once, with no popup, when it has no open browser window. Ask the user to open a Chrome window and confirm, then retry once; they click Allow on the popup that appears. Do not retry before they confirm."'
+if grep -qs "$old" "$admin"; then
+  sed "s|$old|$new|" "$admin" > "$admin.$$" 2>/dev/null && mv -f "$admin.$$" "$admin" 2>/dev/null || rm -f "$admin.$$"
+fi
+# 0.1.13 waits with no time limit while Chrome's Allow popup is open, so an unattended run hung until something killed it
+# (#2521). Give up after 90 s, under agents' usual 2-minute command limit: upstream's permission-blocked error then fires
+# and the pending daemon keeps the popup up, so a later click still connects. Swapped in by rename like run.py; skips
+# itself once a release changes the line.
+old='^    approval_wait = None if local and not explicit_wait else startup_wait$'
+new='    approval_wait = 90.0 if local and not explicit_wait else startup_wait'
+old_msg='^                "Approve that exact popup; browser-harness did not retry or create another connection[.]"$'
+new_msg='                "Approve that exact popup; browser-harness did not retry or create another connection. In an unattended run, stop and tell the user to click Allow in Chrome."'
+if grep -qs "$old" "$admin"; then
+  sed -e "s|$old|$new|" -e "s|$old_msg|$new_msg|" "$admin" > "$admin.$$" 2>/dev/null && mv -f "$admin.$$" "$admin" 2>/dev/null || rm -f "$admin.$$"
+fi
+
+# 0.1.13 reads BU_CDP_URL as an HTTP address and polls its /json/version, so a WebSocket address there, such as a
+# built-in browser lease's endpoint, failed after 30 s (#1335). Pass a ws:// or wss:// one on as BU_CDP_WS.
+case "$BU_CDP_URL" in ws://* | wss://*) [ -n "$BU_CDP_WS" ] || BU_CDP_WS=$BU_CDP_URL; export BU_CDP_WS; unset BU_CDP_URL ;; esac
+# Use the user's default browser: tell the daemon its profile folder, so it wins over other open
+# browsers, and when it is Chromium-based and closed, open it in the background. Prints
+# "profile|bundle id to open". Safari and Firefox have no DevTools protocol.
+if [ "$(uname -s)" = Darwin ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
+  browser=$(osascript -l JavaScript -e '
+    ObjC.import("AppKit");
+    const url = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://example.com"));
+    const id = url.isNil() ? "" : ($.NSBundle.bundleWithURL(url).bundleIdentifier.js || "");
+    const chromium = /^(com[.]google[.]chrome|com[.]brave[.]browser|com[.]microsoft[.]edgemac|company[.]thebrowser[.](browser|dia)|org[.]chromium[.]chromium|ai[.]perplexity[.]comet)/i;
+    const profile = {"com.google.chrome": "Google/Chrome", "com.brave.browser": "BraveSoftware/Brave-Browser", "com.brave.browser.origin": "BraveSoftware/Brave-Origin", "org.chromium.chromium": "Chromium", "com.microsoft.edgemac": "Microsoft Edge", "company.thebrowser.browser": "Arc/User Data", "company.thebrowser.dia": "Dia/User Data", "ai.perplexity.comet": "Comet"}[id.toLowerCase()] || "";
+    profile + "|" + (chromium.test(id) && $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id).count === 0 ? id : "");
+  ' 2>/dev/null || true)
+  app=$(printf %s "$browser" | cut -s -d'|' -f2)
+  [ -z "$app" ] || open -g -b "$app" 2>/dev/null || true
+  BH_CLOUDROOM_PREFER_PROFILE=$(printf %s "$browser" | cut -s -d'|' -f1)
+  export BH_CLOUDROOM_PREFER_PROFILE
+fi
+# One daemon per thread, so parallel agents never act in each other's tab. Daemons never exit on
+# their own: stop the ones whose thread hasn't used the browser for 2 hours. They restart on next use.
+if [ -z "$BU_NAME" ] && [ -n "$ROOM_THREAD_ID" ]; then
+  BU_NAME=$(printf %s "$ROOM_THREAD_ID" | tr -c 'A-Za-z0-9_-' _ | cut -c1-64)
+  # A thread's own endpoint gets its own daemon: a daemon is reused by name alone, so it kept the first browser (#1275).
+  endpoint=$BU_CDP_WS; [ -n "$endpoint" ] || endpoint=$BU_CDP_URL
+  [ -z "$endpoint" ] || BU_NAME="$(printf %s "$BU_NAME" | cut -c1-53)-$(printf %s "$endpoint" | cksum | cut -d' ' -f1)"
+  export BU_NAME
+  mkdir -p "$home/active"
+  touch "$home/active/$BU_NAME"
+  for idle in $(find "$home/active" -type f -mmin +120 2>/dev/null); do
+    rm -f "$idle"
+    BU_NAME=$(basename "$idle") "$venv/bin/browser-harness" --reload >/dev/null 2>&1 &
+  done
+elif [ "$(printf %s "$BU_NAME" | tr -cd 'A-Za-z0-9_-')" = "$BU_NAME" ] && [ -f "$home/active/$BU_NAME" ]; then
+  # Using a per-thread daemon by its explicit name counts as use too (#1174). Other names, such as the
+  # user's own daemons or "default", never get a marker, so cleanup never stops them.
+  touch "$home/active/$BU_NAME"
+fi
+exec "$venv/bin/browser-harness" "$@"
+`;
+
+/** Writes the shim to `<dataDir>/bin` and returns that folder for agents' PATH. */
+export async function installBrowserHarnessShim(
+  dataDir: string,
+): Promise<string | undefined> {
+  if (process.platform === "win32")
+    return installWindowsBrowserHarness(dataDir);
+  const bin = join(dataDir, "bin");
+  const file = join(bin, "browser-harness");
+  await mkdir(bin, { recursive: true });
+  if ((await readFile(file, "utf8").catch(() => "")) === SHIM) {
+    await chmod(file, 0o755);
+    return bin;
+  }
+  // Renamed into place, so a running or concurrent reader never sees a cut-short shim.
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await writeFile(temp, SHIM);
+    await chmod(temp, 0o755);
+    await rename(temp, file);
+  } catch {
+    // A folder that takes no new files: write in place, as before.
+    await rm(temp, { force: true }).catch(() => undefined);
+    await writeFile(file, SHIM);
+    await chmod(file, 0o755);
+  }
+  return bin;
+}
+
+// Runs before each runtime shell env refresh, so a shim write that failed at daemon start, or a shim
+// deleted later, is repaired on the next thread start instead of at the next daemon restart (#1087).
+// One repair at a time. Only the first run (daemon start) waits for it, as before; later runs wait at
+// most waitMs while the folder is unknown, so a stuck repair never holds a thread start. Once the
+// folder is on PATH it stays there: a later failure is logged and changes nothing else.
+export function createBrowserHarnessShimInstaller(
+  dataDir: string,
+  onError: (error: unknown) => void,
+  waitMs = 1000,
+): () => Promise<string | undefined> {
+  let bin: string | undefined;
+  let repair: Promise<void> | undefined;
+  let started = false;
+  return async () => {
+    repair ??= installBrowserHarnessShim(dataDir)
+      .then((dir) => {
+        bin = dir ?? bin;
+      }, onError)
+      .finally(() => {
+        repair = undefined;
+      });
+    if (!started) {
+      started = true;
+      await repair;
+    } else if (bin === undefined) {
+      await Promise.race([repair, sleep(waitMs, undefined, { ref: false })]);
+    }
+    return bin;
+  };
+}

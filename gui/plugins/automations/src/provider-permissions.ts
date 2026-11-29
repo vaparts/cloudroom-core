@@ -1,0 +1,106 @@
+import { clampPermissionModeToCeiling } from "@cloudroom/domain";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { AgentEnvironment, PermissionMode } from "./rpc-types.js";
+
+type ProviderPermissionApi = {
+  sdk: {
+    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
+  };
+};
+
+type ProviderRouting = NonNullable<
+  Parameters<ProviderPermissionApi["sdk"]["providers"]["list"]>[0]
+>;
+
+export function providerRoutingForEnvironment(
+  environment: AgentEnvironment,
+): ProviderRouting {
+  if (environment.type === "reuse") {
+    return { environmentId: environment.environmentId };
+  }
+  if (environment.type === "host" && environment.hostId !== undefined) {
+    return { hostId: environment.hostId };
+  }
+  return {};
+}
+
+export async function resolvePermissionMode(
+  room: ProviderPermissionApi,
+  providerId: string,
+  requested: PermissionMode | undefined,
+  routing: ProviderRouting = {},
+  /** The creating thread's mode when it is below Full Access: the default never goes above it (#2093). */
+  ceiling?: PermissionMode,
+): Promise<PermissionMode> {
+  const providers = await room.sdk.providers.list(routing);
+  const provider = providers.find((candidate) => candidate.id === providerId);
+  if (provider === undefined || provider.available === false) {
+    throw new Error(`Provider ${providerId} is not available.`);
+  }
+  if (
+    requested !== undefined &&
+    !provider.capabilities.permissionModes.includes(requested)
+  ) {
+    throw new Error(
+      `Permission mode ${requested} is not supported by provider ${providerId}.`,
+    );
+  }
+  if (requested !== undefined) return requested;
+  if (ceiling !== undefined) {
+    const capped = clampPermissionModeToCeiling({
+      ceiling,
+      permissionMode: "full",
+      permissionModes: provider.capabilities.permissionModes,
+    });
+    if (capped === null) {
+      throw new Error(
+        `Provider ${providerId} has no permission mode at or below ${ceiling}, this thread's.`,
+      );
+    }
+    return capped;
+  }
+  // Loops run unattended, so they default to Full like new threads do.
+  if (provider.capabilities.permissionModes.includes("full")) {
+    return "full";
+  }
+  if (provider.capabilities.permissionModes.includes("auto")) {
+    return "auto";
+  }
+  throw new Error(
+    `Provider ${providerId} has no supported default permission mode.`,
+  );
+}
+
+export async function requireReasoningLevel(
+  room: ProviderPermissionApi,
+  providerId: string,
+  reasoningLevel: string,
+  routing: ProviderRouting = {},
+): Promise<void> {
+  const providers = await room.sdk.providers.list(routing);
+  const supported =
+    providers
+      .find((candidate) => candidate.id === providerId)
+      ?.reasoningLevels?.map(({ id }) => id) ?? [];
+  if (supported.length > 0 && !supported.includes(reasoningLevel)) {
+    throw new Error(
+      `Reasoning level ${reasoningLevel} is not supported by provider ${providerId}. Supported: ${supported.join(", ")}.`,
+    );
+  }
+}
+
+export async function requireServiceTier(
+  room: ProviderPermissionApi,
+  providerId: string,
+  serviceTier: string | undefined,
+  routing: ProviderRouting = {},
+): Promise<void> {
+  if (serviceTier === undefined || serviceTier === "default") return;
+  const providers = await room.sdk.providers.list(routing);
+  const provider = providers.find((candidate) => candidate.id === providerId);
+  if (provider?.capabilities.supportsServiceTier === false) {
+    throw new Error(
+      `Service tier ${serviceTier} is not supported by provider ${providerId}. Clear it with --service-tier none.`,
+    );
+  }
+}
