@@ -1,10 +1,13 @@
 # Fork notes
 
-This is a fork of [davidondrej/cloudroom-gui](https://github.com/davidondrej/cloudroom-gui).
-It tracks upstream and adds what we need on top. The same rules apply to the
-forks of [cloudroom-core](https://github.com/vaparts/cloudroom-core) and
-[skills](https://github.com/vaparts/skills); this file is the single place
-they are written down.
+This is a fork of [davidondrej/cloudroom](https://github.com/davidondrej/cloudroom),
+one repo for the app (`gui/`), the core (`core/`) and skills (`skills/`).
+It tracks upstream and adds what we need on top.
+
+Upstream moved the app here from `davidondrej/cloudroom-gui` (archived since
+GUI v128) and kept its history, so our GUI work was merged in from
+[vaparts/cloudroom-gui](https://github.com/vaparts/cloudroom-gui). That fork
+and [vaparts/skills](https://github.com/vaparts/skills) are no longer synced.
 
 ## Rules
 
@@ -17,77 +20,87 @@ they are written down.
 
 | File | Change | On conflict |
 |---|---|---|
-| `gui/turbo.json` | `bb-plugin-provider-agy#typecheck` entry | re-add the entry |
-| `gui/pnpm-lock.yaml` | `plugins/provider-agy` importer block | take upstream, re-add only that block, check with `pnpm install --frozen-lockfile` |
+| `gui/turbo.json` | `bb-plugin-provider-agy#typecheck` entry | take upstream, re-add the entry |
+| `gui/pnpm-lock.yaml` | `plugins/provider-agy` importer block | take upstream, then from `gui/` run `npx -y pnpm@<packageManager version from gui/package.json> install --lockfile-only`; keep only the `plugins/provider-agy` importer in the diff, then check with `pnpm install --frozen-lockfile` |
+
+Our plugin follows upstream package conventions, which change now and then
+(v162 switched `typecheck` to `bun check`, v164 dropped the `typescript-7`
+alias). On each sync, compare `gui/plugins/provider-agy/package.json` with a
+sibling such as `gui/plugins/provider-pi/package.json`.
 
 ## Upstream sync
 
 A script loop runs `fork/upstream-watch.sh` every two hours. It costs no
-tokens: it fetches, and prints nothing unless gui or core has new snapshots
-and no sync PR is open. Then it starts one sync thread with the pending list.
-That thread triages, opens the sync PRs, asks the user, and on a yes merges
-and rebuilds. Skills are triaged along with each run.
+tokens: it fetches, and prints nothing unless upstream has new snapshots and
+no sync PR is open. Then it starts one sync thread with the pending list.
+That thread triages, opens the sync PR, asks the user, and on a yes merges
+and rebuilds.
 
-Upstream publishes squashed source snapshots ("Publish GUI source for vN",
-"Publish core 0.1.N: ..."), often daily. A snapshot is the unit of review.
-Release tags are offset from the snapshot commits, so do not use tags to tell
-what is synced.
+Upstream publishes squashed snapshots ("Publish GUI vN and core 0.1.N"),
+often daily, plus separate README commits. A snapshot is the unit of review.
+Release notes per GUI version are in `gui/CHANGELOG.md`. Release tags are
+offset from the snapshot commits, so do not use tags to tell what is synced.
 
-Pending snapshots for a repo are `git log --oneline origin/main..upstream/main`
+Pending snapshots are `git log --oneline --first-parent origin/main..upstream/main`
 after `git fetch upstream`.
 
-Clones: `~/projects/cloudroom-gui` and `~/projects/cloudroom-core`, each with
-an `upstream` remote. Skills: read through `gh api`.
-
-The installed provider-agy plugin is built from `~/projects/cloudroom-gui`, so
-the sync never switches branches there. It works in the worktree
-`~/projects/cloudroom-gui-sync` (`git worktree add --detach
-~/projects/cloudroom-gui-sync origin/main` from the main clone, once), starting
-each run with `git fetch --multiple origin upstream && git switch --detach origin/main`.
+The main clone is `~/projects/cloudroom-core`, with an `upstream` remote.
+The installed provider-agy plugin is built from it, so the sync never
+switches branches there. It works in the worktree
+`~/projects/cloudroom-core-sync` (`git worktree add --detach
+~/projects/cloudroom-core-sync origin/main` from the main clone, once),
+starting each run with
+`git fetch --multiple origin upstream && git switch --detach origin/main`.
 
 ### 1. Triage
 
-For every pending snapshot, read the commit title (core titles carry release
-notes) and the diff (`git diff --stat`, then the parts that matter). Sort each
-change into one bucket:
+For every pending snapshot, read its `gui/CHANGELOG.md` entry and the diff
+(`git diff --stat`, then the parts that matter). Sort each change into one
+bucket:
 
 - **Affects us**: plugin SDK, provider bridge protocol, `room-cli`, host
   daemon protocol, `plugins/` conventions, or any file in the table above.
 - **Useful**: local features and fixes we want.
 - **Upstream cloud**: the author's hosted service, website and cloud
-  sandboxes. Call out separately any new data flow to the author's servers.
+  sandboxes. Call out separately any new data flow to the author's servers,
+  including telemetry (`gui/apps/server/src/services/system/telemetry.ts`).
 - **Noise**: everything else.
 
-For skills, list added or changed skills and say which could be useful to us.
+For `skills/`, list added or changed skills and say which could be useful to us.
 
 Open one issue per sync run in this repo, titled `Upstream triage YYYY-MM-DD`,
-labelled `upstream-triage`: one section per repo, one line per change, the
-snapshot commit for each, and the sync PRs below.
+labelled `upstream-triage`: one section per area (gui, core, skills), one
+line per change, the snapshot commit for each, and the sync PR below.
 
 ### 2. Sync
 
-For gui and core: branch `sync/<repo>-<YYYY-MM-DD>` from `main`, merge
-`upstream/main`, resolve conflicts with the table above, run the checks,
-push, and open a PR into `main` that links the triage issue. Never merge it.
+Branch `sync/<YYYY-MM-DD>` from `main`, merge `upstream/main`, resolve
+conflicts with the table above, run the checks, push, and open a PR into
+`main` that links the triage issue. Never merge it.
 
-Skip a core snapshot whose upstream CI failed
-(`gh api repos/davidondrej/cloudroom-core/commits/<sha>/check-runs`); sync up
-to the newest green one and say so in the issue.
+Upstream CI has two jobs, `core` and `app`
+(`gh api repos/davidondrej/cloudroom/commits/<sha>/check-runs`). Skip a
+snapshot whose `core` job failed; sync up to the newest green one and say so
+in the issue. If `app` failed, read the failing step before you call it a
+code failure, and say what it was.
 
 Checks:
 
 - gui, from `gui/`: `pnpm install --frozen-lockfile`, then
-  `pnpm exec turbo run typecheck test --filter=bb-plugin-provider-agy`.
-- core: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
-  then `umask 022; TMPDIR=/var/tmp cargo test --locked --all-targets`.
-  With git older than 2.54, `harness_commits_drop_ai_co_authors_and_keep_human_ones`
-  fails for environment reasons; skip it with `-- --skip` and say so.
+  `pnpm exec turbo run typecheck test --filter=bb-plugin-provider-agy`
+  (`bun` must be on `PATH`).
+- core: we carry no changes under `core/`. If
+  `git diff --quiet upstream/main HEAD -- core` holds and the `core` job is
+  green on that commit, that job is the check: it runs the same commands on
+  the same tree. Otherwise, from `core/`: `cargo fmt --check`,
+  `cargo clippy --locked --all-targets -- -D warnings`, then
+  `umask 022; TMPDIR=/var/tmp cargo test --locked --all-targets`.
 
 If a check fails, open the PR anyway as a draft, with the failure in the
 description.
 
-If a sync PR for the repo is already open, merge the newer snapshots into its
-branch instead of opening another one.
+If a sync PR is already open, merge the newer snapshots into its branch
+instead of opening another one.
 
 ### 3. Ask
 
@@ -100,10 +113,10 @@ On a yes:
 
 1. Fetch upstream again. If newer snapshots arrived, merge them into the sync
    branch and rerun the checks; if they matter, report and ask again.
-2. Merge each sync PR with
-   `gh api -X PUT repos/vaparts/<repo>/pulls/<n>/merge -f merge_method=merge`
+2. Merge the sync PR with
+   `gh api -X PUT repos/vaparts/cloudroom-core/pulls/<n>/merge -f merge_method=merge`
    and close the triage issue.
-3. In `~/projects/cloudroom-gui`: if it is not on `main` or has uncommitted
+3. In `~/projects/cloudroom-core`: if it is not on `main` or has uncommitted
    changes, stop and report. Otherwise `git pull --ff-only`.
 4. Rebuild the plugin only if the merged range touches
    `gui/packages/plugin-sdk`, `gui/packages/provider-bridge-protocol`,
