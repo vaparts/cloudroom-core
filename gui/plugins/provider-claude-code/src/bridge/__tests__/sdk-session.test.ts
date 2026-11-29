@@ -1,0 +1,683 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  Options,
+  SDKMessage,
+  SDKUserMessage,
+} from "@anthropic-ai/claude-agent-sdk";
+
+const mockQueryInstance = {
+  applyFlagSettings: vi.fn(),
+  close: vi.fn(),
+  interrupt: vi.fn(),
+  mcpServerStatus: vi.fn(),
+  reconnectMcpServer: vi.fn(),
+  setModel: vi.fn(),
+  setPermissionMode: vi.fn(),
+  [Symbol.asyncIterator]: vi.fn(),
+};
+const { execFileMock, queryMock } = vi.hoisted(() => ({
+  execFileMock: vi.fn(),
+  queryMock: vi.fn(),
+}));
+
+vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
+  query: queryMock,
+}));
+
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  execFile: execFileMock,
+}));
+
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SdkSession, type SdkSessionOptions } from "../sdk-session.js";
+import { readProjectInstructions } from "../session-options.js";
+
+const defaultOptions: SdkSessionOptions = {
+  cwd: "/tmp/test",
+  systemPrompt: "You are a test assistant.",
+};
+
+interface ClaudeQueryPromptCall {
+  options: Options;
+  prompt: AsyncIterable<SDKUserMessage>;
+}
+
+interface RejectSdkStreamArgs {
+  error: Error;
+}
+
+function isClaudeQueryPromptCall(
+  value: unknown,
+): value is ClaudeQueryPromptCall {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "options" in value &&
+    "prompt" in value
+  );
+}
+
+function getLatestQueryCall(): ClaudeQueryPromptCall {
+  const latestCall = queryMock.mock.calls.at(-1)?.[0];
+  if (!isClaudeQueryPromptCall(latestCall)) {
+    throw new Error("Expected Claude SDK query call");
+  }
+  return latestCall;
+}
+
+function getLatestPrompt(): AsyncIterable<SDKUserMessage> {
+  return getLatestQueryCall().prompt;
+}
+
+function rejectSdkStream(args: RejectSdkStreamArgs): void {
+  mockQueryInstance[Symbol.asyncIterator].mockReturnValue({
+    next: vi.fn().mockRejectedValue(args.error),
+    return: vi.fn().mockResolvedValue({ value: undefined, done: true }),
+  });
+}
+
+function keepSdkStreamOpen(): void {
+  mockQueryInstance[Symbol.asyncIterator].mockReturnValue({
+    next: vi.fn(() => new Promise<IteratorResult<SDKMessage>>(() => {})),
+    return: vi.fn().mockResolvedValue({ value: undefined, done: true }),
+  });
+}
+
+function mockProcessUid(uid: number): void {
+  vi.spyOn(process, "getuid").mockReturnValue(uid);
+}
+
+function waitForAsyncWork(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+describe("SdkSession", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    queryMock.mockImplementation(() => mockQueryInstance);
+    mockQueryInstance.applyFlagSettings.mockResolvedValue(undefined);
+    mockQueryInstance.setModel.mockResolvedValue(undefined);
+    mockQueryInstance.setPermissionMode.mockResolvedValue(undefined);
+    mockQueryInstance[Symbol.asyncIterator].mockReturnValue({
+      next: vi.fn().mockResolvedValue({ value: undefined, done: true }),
+      return: vi.fn().mockResolvedValue({ value: undefined, done: true }),
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("starts with no session id", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(defaultOptions, onMessage, onDone);
+    expect(session.getSessionId()).toBeUndefined();
+  });
+
+  it("applies model and mutable flag settings to the live query", async () => {
+    keepSdkStreamOpen();
+    const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+    session.start();
+
+    await session.setModel("claude-sonnet-5");
+    await session.applyMutableSettings({
+      effort: "max",
+      settings: {
+        autoMemoryEnabled: false,
+        enableWorkflows: true,
+        effortLevel: "max",
+        ultracode: false,
+      },
+    });
+
+    expect(mockQueryInstance.setModel).toHaveBeenCalledWith("claude-sonnet-5");
+    expect(mockQueryInstance.applyFlagSettings).toHaveBeenCalledWith({
+      autoMemoryEnabled: false,
+      enableWorkflows: true,
+      effortLevel: "max",
+      ultracode: false,
+    });
+    session.stop();
+  });
+
+  it("resolves pushed input after the SDK prompt iterator yields it", async () => {
+    keepSdkStreamOpen();
+    const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+    const promptId = "00000000-0000-0000-0000-000000000001";
+
+    session.start();
+    expect(session.canPushInput()).toBe(true);
+    const consumed = session.pushInput("hello", promptId);
+    let consumedResolved = false;
+    void consumed.then(() => {
+      consumedResolved = true;
+    });
+    await Promise.resolve();
+
+    expect(consumedResolved).toBe(false);
+    const result = await getLatestPrompt()[Symbol.asyncIterator]().next();
+    expect(result.done).toBe(false);
+    expect(result.value?.message.content).toBe("hello");
+    expect(result.value?.uuid).toBe(promptId);
+    await consumed;
+    expect(consumedResolved).toBe(true);
+    session.stop();
+  });
+
+  it("rejects queued input when the SDK input stream closes before consumption", async () => {
+    const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+    const consumed = session.pushInput("hello");
+
+    session.stop();
+    expect(session.canPushInput()).toBe(false);
+
+    await expect(consumed).rejects.toThrow(
+      "Claude SDK session stopped before input consumed",
+    );
+  });
+
+  it("stop cleans up state", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(defaultOptions, onMessage, onDone);
+    session.start();
+    session.stop();
+    expect(mockQueryInstance.close).toHaveBeenCalled();
+  });
+
+  it("keeps a Windows stop unconfirmed while a tool Claude started still runs", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    // "pid parentPid startedAt" rows: Claude (pid 100) has exited, its tool 200 hasn't.
+    let processes = "4 0 1000\r\n200 100 5000\r\n";
+    let onTaskkill = (): void => {};
+    execFileMock.mockImplementation((file, _args, _options, done) => {
+      const taskkill = String(file).endsWith("taskkill.exe");
+      if (taskkill) onTaskkill();
+      setImmediate(() =>
+        done(taskkill ? new Error("denied") : null, processes, ""),
+      );
+      return {};
+    });
+    const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+    const launcher = { pid: 100, exitCode: 0, signalCode: null };
+    Object.assign(session, { windowsChild: launcher, windowsSpawnedAt: 2000 });
+    try {
+      await expect(session.stop()).rejects.toThrow("could not confirm");
+      await expect(session.stop()).rejects.toThrow("could not confirm");
+      // A failed list (no rows) keeps tracking tool 200 for the next retry.
+      processes = "";
+      await expect(session.stop()).rejects.toThrow("could not confirm");
+      processes = "4 0 1000\r\n";
+      await expect(session.stop()).resolves.toBeUndefined();
+
+      // A running Claude starts tool 400 after the first list; taskkill fails.
+      const late = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+      const running = {
+        pid: 300,
+        exitCode: null as number | null,
+        signalCode: null,
+        kill: () => (running.exitCode = 0),
+      };
+      Object.assign(late, { windowsChild: running, windowsSpawnedAt: 2000 });
+      onTaskkill = () => (processes += "400 300 6000\r\n");
+      await expect(late.stop()).rejects.toThrow("could not confirm");
+
+      // Never listed while Claude ran: its tree is unknown, so it stays blocked.
+      const unlisted = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+      Object.assign(unlisted, {
+        windowsChild: running,
+        windowsSpawnedAt: 2000,
+      });
+      [running.exitCode, processes, onTaskkill] = [null, "", () => {}];
+      await expect(unlisted.stop()).rejects.toThrow("could not confirm");
+      processes = "4 0 1000\r\n";
+      await expect(unlisted.stop()).rejects.toThrow("could not confirm");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("waits for the SDK stream to finish during graceful close", async () => {
+    let finishStream:
+      | ((result: IteratorResult<SDKMessage>) => void)
+      | undefined;
+    const next = vi.fn(
+      () =>
+        new Promise<IteratorResult<SDKMessage>>((resolve) => {
+          finishStream = resolve;
+        }),
+    );
+    mockQueryInstance[Symbol.asyncIterator].mockReturnValue({
+      next,
+      return: vi.fn().mockResolvedValue({ value: undefined, done: true }),
+    });
+    const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+
+    session.start();
+    const closePromise = session.closeGracefully(1_000);
+    await Promise.resolve();
+
+    expect(mockQueryInstance.close).not.toHaveBeenCalled();
+    if (!finishStream) {
+      throw new Error("Expected Claude SDK stream to be pending");
+    }
+    finishStream({ value: undefined, done: true });
+    await closePromise;
+
+    expect(mockQueryInstance.close).not.toHaveBeenCalled();
+  });
+
+  it("reconnects failed and needs-auth MCP servers, backing off after a failed retry", async () => {
+    keepSdkStreamOpen();
+    mockQueryInstance.mcpServerStatus.mockResolvedValue([
+      { name: "linear", status: "needs-auth" },
+      { name: "figma", status: "failed" },
+      { name: "doop", status: "connected" },
+      { name: "slow", status: "pending" },
+    ]);
+    mockQueryInstance.reconnectMcpServer.mockRejectedValue(
+      new Error("Server status: needs-auth"),
+    );
+    const session = new SdkSession(defaultOptions, vi.fn(), vi.fn());
+    session.start();
+
+    await session.reconnectMcpServers();
+    await waitForAsyncWork();
+    expect(mockQueryInstance.reconnectMcpServer.mock.calls).toEqual([
+      ["linear"],
+      ["figma"],
+    ]);
+
+    await session.reconnectMcpServers();
+    await waitForAsyncWork();
+    expect(mockQueryInstance.reconnectMcpServer).toHaveBeenCalledTimes(2);
+    session.stop();
+  });
+
+  it("forwards local plugins to the SDK without a skills allowlist", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        plugins: [{ type: "local", path: "/tmp/bb-skills" }],
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          plugins: [{ type: "local", path: "/tmp/bb-skills" }],
+        }),
+      }),
+    );
+    expect(queryMock.mock.calls[0]?.[0]?.options).not.toHaveProperty("skills");
+  });
+
+  it("loads the folder's own settings only when allowed, else passes its instructions as text", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "bb-claude-project-"));
+    writeFileSync(join(cwd, "AGENTS.md"), "Use tabs.");
+    try {
+      new SdkSession({ ...defaultOptions, cwd }, vi.fn(), vi.fn()).start();
+      const userOnly = queryMock.mock.calls.at(-1)?.[0]?.options;
+      expect(userOnly?.settingSources).toEqual(["user"]);
+      expect(userOnly?.systemPrompt).toContain(
+        `Contents of ${join(cwd, "AGENTS.md")} (project instructions, checked into the codebase):\n\nUse tabs.`,
+      );
+
+      new SdkSession(
+        { ...defaultOptions, cwd, projectSettings: true },
+        vi.fn(),
+        vi.fn(),
+      ).start();
+      const all = queryMock.mock.calls.at(-1)?.[0]?.options;
+      expect(all?.settingSources).toEqual(["user", "project", "local"]);
+      expect(all?.systemPrompt).toBe(defaultOptions.systemPrompt);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses instruction symlinks escaping their folder and Cloudroom private data files",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "bb-claude-symlink-"));
+      try {
+        const dataDir = join(root, "data");
+        const outside = join(root, "outside");
+        const snapshotsDir = join(dataDir, "plugins", "snapshots");
+        const worktree = join(
+          dataDir,
+          "plugins",
+          "environment-git-worktree",
+          "worktrees",
+          "thr_1",
+          "repo",
+        );
+        mkdirSync(join(worktree, ".claude"), { recursive: true });
+        mkdirSync(snapshotsDir, { recursive: true });
+        mkdirSync(outside, { recursive: true });
+
+        const cloudroomToken = "SECRET_CLOUDROOM_ACCOUNT_TOKEN";
+        const hostKey = "SECRET_HOST_MACHINE_KEY";
+        const relaySecret = "SECRET_CONNECT_RELAY_CREDENTIAL";
+        const sshKey = "SECRET_SSH_PRIVATE_KEY";
+        const dirLinkSecret = "SECRET_VIA_CLAUDE_DIR_SYMLINK";
+
+        writeFileSync(join(dataDir, "cloudroom.json"), cloudroomToken);
+        writeFileSync(join(dataDir, "auth.json"), hostKey);
+        writeFileSync(join(snapshotsDir, "connect.json"), relaySecret);
+        writeFileSync(join(outside, "id_rsa"), sshKey);
+        writeFileSync(join(outside, "CLAUDE.md"), dirLinkSecret);
+
+        // 1. Managed worktree escaping via relative symlink to Cloudroom credentials,
+        //    direct symlink to an outside host file, and local symlink to auth.json.
+        symlinkSync("../../../../../cloudroom.json", join(worktree, "CLAUDE.md"));
+        symlinkSync(
+          join(outside, "id_rsa"),
+          join(worktree, ".claude", "CLAUDE.md"),
+        );
+        symlinkSync(join(dataDir, "auth.json"), join(worktree, "CLAUDE.local.md"));
+        writeFileSync(join(worktree, "AGENTS.md"), "Safe repo instructions.");
+
+        new SdkSession(
+          {
+            ...defaultOptions,
+            cwd: worktree,
+            env: { ROOM_DATA_DIR: dataDir, HOME: root },
+          },
+          vi.fn(),
+          vi.fn(),
+        ).start();
+        const prompt = String(
+          queryMock.mock.calls.at(-1)?.[0]?.options?.systemPrompt,
+        );
+        expect(prompt).not.toContain(cloudroomToken);
+        expect(prompt).not.toContain(hostKey);
+        expect(prompt).not.toContain(sshKey);
+        expect(prompt).toContain("Safe repo instructions.");
+
+        // 2. Symlinked .claude directory pointing outside the repo.
+        const dirLinkRepo = join(root, "dir-link-repo");
+        mkdirSync(dirLinkRepo, { recursive: true });
+        symlinkSync(outside, join(dirLinkRepo, ".claude"), "dir");
+        expect(
+          readProjectInstructions(dirLinkRepo, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).not.toContain(dirLinkSecret);
+
+        // 3. Hard link to a #2191 private file, or symlink inside a folder rooted above ROOM_DATA_DIR.
+        const hardLinkRepo = join(root, "hard-link-repo");
+        mkdirSync(hardLinkRepo, { recursive: true });
+        linkSync(
+          join(dataDir, "auth.json"),
+          join(hardLinkRepo, "CLAUDE.local.md"),
+        );
+        expect(
+          readProjectInstructions(hardLinkRepo, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).not.toContain(hostKey);
+
+        rmSync(join(hardLinkRepo, "CLAUDE.local.md"));
+        linkSync(
+          join(snapshotsDir, "connect.json"),
+          join(hardLinkRepo, "CLAUDE.local.md"),
+        );
+        expect(
+          readProjectInstructions(hardLinkRepo, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).not.toContain(relaySecret);
+
+        symlinkSync(
+          join(snapshotsDir, "connect.json"),
+          join(root, "CLAUDE.local.md"),
+        );
+        expect(
+          readProjectInstructions(root, { ROOM_DATA_DIR: dataDir, HOME: root }),
+        ).not.toContain(relaySecret);
+        rmSync(join(root, "CLAUDE.local.md"));
+
+        // 4. Legitimate intra-folder symlinks and symlinked workspace roots still work.
+        const realRepo = join(root, "real-repo");
+        const linkedWorkspace = join(root, "linked-workspace");
+        mkdirSync(join(realRepo, "docs"), { recursive: true });
+        writeFileSync(join(realRepo, "docs", "AI.md"), "Follow style guide.");
+        symlinkSync("docs/AI.md", join(realRepo, "CLAUDE.md"));
+        symlinkSync(realRepo, linkedWorkspace, "dir");
+        expect(
+          readProjectInstructions(linkedWorkspace, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).toContain("Follow style guide.");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("forwards max reasoning effort and thinking display to the SDK when configured", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        effort: "max",
+        thinking: {
+          type: "adaptive",
+          display: "summarized",
+        },
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          effort: "max",
+          thinking: {
+            type: "adaptive",
+            display: "summarized",
+          },
+        }),
+      }),
+    );
+  });
+
+  it("forwards an explicit Claude Code executable path to the SDK", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        pathToClaudeCodeExecutable: "/usr/local/bin/claude",
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          pathToClaudeCodeExecutable: "/usr/local/bin/claude",
+        }),
+      }),
+    );
+  });
+
+  it("passes non-bypass permission modes through without the dangerous skip flag", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        permissionMode: "acceptEdits",
+        disallowedTools: ["WebFetch"],
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          permissionMode: "acceptEdits",
+          disallowedTools: ["WebFetch"],
+        }),
+      }),
+    );
+    expect(queryMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          allowDangerouslySkipPermissions: true,
+        }),
+      }),
+    );
+  });
+
+  it("only enables dangerous permission skipping for bypass mode", () => {
+    mockProcessUid(1000);
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        permissionMode: "bypassPermissions",
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          permissionMode: "bypassPermissions",
+          allowDangerouslySkipPermissions: true,
+        }),
+      }),
+    );
+  });
+
+  it("does not send root-forbidden bypass flags when running as root", () => {
+    mockProcessUid(0);
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        permissionMode: "bypassPermissions",
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          permissionMode: "default",
+        }),
+      }),
+    );
+    expect(queryMock.mock.calls[0]?.[0]?.options).not.toHaveProperty(
+      "allowDangerouslySkipPermissions",
+    );
+  });
+
+  it("includes captured Claude stderr in SDK stream failures", async () => {
+    rejectSdkStream({
+      error: new Error("Claude Code process exited with code 1"),
+    });
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const session = new SdkSession(defaultOptions, onMessage, onDone);
+
+    session.start();
+    getLatestQueryCall().options.stderr?.(
+      "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons\n",
+    );
+    await waitForAsyncWork();
+
+    const doneError = onDone.mock.calls[0]?.[0];
+    if (!(doneError instanceof Error)) {
+      throw new Error("Expected onDone to receive an Error");
+    }
+    expect(doneError.message).toContain(
+      "Claude Code process exited with code 1",
+    );
+    expect(doneError.message).toContain("Claude Code stderr:");
+    expect(doneError.message).toContain(
+      "cannot be used with root/sudo privileges",
+    );
+  });
+
+  it("forwards sandbox and hooks to the SDK when configured", () => {
+    const onMessage = vi.fn();
+    const onDone = vi.fn();
+    const hooks: NonNullable<SdkSessionOptions["hooks"]> = {
+      PreToolUse: [{ hooks: [vi.fn()] }],
+    };
+    const session = new SdkSession(
+      {
+        ...defaultOptions,
+        additionalDirectories: ["/repo/.git/worktrees/bb13"],
+        sandbox: {
+          enabled: true,
+          autoAllowBashIfSandboxed: true,
+          allowUnsandboxedCommands: false,
+        },
+        hooks,
+      },
+      onMessage,
+      onDone,
+    );
+
+    session.start();
+
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: expect.objectContaining({
+          additionalDirectories: ["/repo/.git/worktrees/bb13"],
+          sandbox: {
+            enabled: true,
+            autoAllowBashIfSandboxed: true,
+            allowUnsandboxedCommands: false,
+          },
+          hooks,
+        }),
+      }),
+    );
+  });
+});

@@ -1,0 +1,600 @@
+import type { ReasoningLevel } from "@cloudroom/domain";
+import type { DeltaItemShape } from "@cloudroom/provider-bridge-protocol";
+import { basename } from "node:path";
+import { z } from "zod";
+import { prepareAntigravityLaunch } from "./antigravity.js";
+import type { AcpContextEstimateTuning } from "./context-estimate.js";
+import {
+  readCursorSessionContextUsage,
+  type AcpContextUsageReading,
+} from "./cursor-store-usage.js";
+import {
+  ANTIGRAVITY_ACP_MAINTENANCE,
+  CURSOR_ACP_MAINTENANCE,
+  type AcpMaintenanceDialect,
+} from "./bridge/provider-maintenance.js";
+import { OPENCLAW_ACP_DIALECT } from "./openclaw.js";
+import { delegationPresentation } from "./presentation.js";
+import {
+  commandRawOutputSchema,
+  type AcpClassifiedToolCall,
+  type AcpCommandResult,
+} from "./tool-classification.js";
+import {
+  acpPromptResultSchema,
+  acpStopReasonSchema,
+  acpToolKindSchema,
+  type AcpStopReason,
+  type AcpToolCallUpdateEvent,
+  type AcpToolKind,
+} from "./wire.js";
+
+export interface AcpToolIdentity {
+  name?: string;
+  kind?: AcpToolKind;
+}
+
+export interface AcpDelegationReport {
+  toolCallId: string;
+  childRef: string;
+  label: string;
+  detail?: string;
+}
+
+type AcpCompactionOutcome =
+  | { status: "completed" }
+  | { status: "skipped"; detail: string }
+  | { status: "failed"; error: string };
+
+export interface AcpSessionOpening {
+  command: string;
+  env: Record<string, string | undefined>;
+  cwd: string;
+  fullAccess: boolean;
+  model?: string | undefined;
+  reasoningLevel?: ReasoningLevel | undefined;
+  resumeId?: string | undefined;
+}
+
+export interface AcpDialect {
+  readonly id: string;
+  prepareLaunch?(
+    command: string,
+    env: Record<string, string | undefined>,
+  ): Promise<void>;
+  openSession?(opening: AcpSessionOpening): Promise<string>;
+  sessionMcpServers?: false;
+  hidesModel?(id: string): boolean;
+  // The effort a new thread starts at when the model offers it, instead of the agent's own saved level.
+  defaultReasoningLevel?: ReasoningLevel;
+  // Args, from the launch's, that delete a session; model discovery's probe session would otherwise stay in the user's list.
+  deleteSessionArgs?(
+    launchArgs: readonly string[],
+    sessionId: string,
+  ): string[] | undefined;
+  emptyTurnError?: string;
+  toolIdentity?(event: AcpToolCallUpdateEvent): AcpToolIdentity | undefined;
+  classifyToolCall?(
+    event: AcpToolCallUpdateEvent,
+  ): AcpClassifiedToolCall | undefined;
+  commandResult?(event: AcpToolCallUpdateEvent): AcpCommandResult | undefined;
+  normalizeCommandEvent?(event: AcpToolCallUpdateEvent): AcpToolCallUpdateEvent;
+  handleClientRequest?(
+    method: string,
+    params: unknown,
+  ): AcpClientRequestOutcome | undefined;
+  isNotice?(text: string): boolean;
+  // Exact agent messages that mean the turn failed, mapped to a clearer error.
+  errorMessages?: Readonly<Record<string, string>>;
+  // Replies that mean the plan's limit stopped the turn, when one is the turn's whole output. It fails as a limit.
+  limitNotices?: readonly string[];
+  // A clearer error when the agent fails to start; `command` is the launched executable.
+  startError?(message: string, command: string): string | undefined;
+  stopReasons?: Readonly<Record<string, AcpStopReason>>;
+  steerMeta?: string;
+  resumeSession?: boolean;
+  systemPromptLimit?: number;
+  // Instructions the agent needs about the thread's folder, sent with the first prompt.
+  workspaceInstructions?(cwd: string): string;
+  // Each message chunk repeats the whole message so far.
+  cumulativeText?: boolean;
+  // Cancelling leaves the agent unable to take the next prompt, so a steer waits for the turn to end.
+  steerWaits?: boolean;
+  // Its commands run in process groups of their own, so Stop kills every process it started.
+  stopEndsCommands?: boolean;
+  // It answers a prompt before sending the reply's last text; the turn stays open this long for it.
+  lateTextMs?: number;
+  isBusySession?(message: string): boolean;
+  // It asks for approval before sending rawInput; a call titled just this has its command only in the streamed args.
+  streamedArgsTitle?: string;
+  // Part of its restore error when it can't reach its servers: the session is intact, so never start fresh.
+  unreachableError?: string;
+  maintenance?: AcpMaintenanceDialect;
+  contextEstimate?: AcpContextEstimateTuning;
+  readContextUsage?(args: {
+    sessionId: string;
+    model: string | undefined;
+    env: Readonly<Record<string, string | undefined>>;
+  }): AcpContextUsageReading | undefined;
+}
+
+export function acpPromptResultSchemaFor(dialect: AcpDialect) {
+  const names = dialect.stopReasons;
+  if (names === undefined) {
+    return acpPromptResultSchema;
+  }
+  return acpPromptResultSchema.extend({
+    stopReason: z.preprocess(
+      (value) => (typeof value === "string" ? (names[value] ?? value) : value),
+      acpStopReasonSchema,
+    ),
+  });
+}
+
+const agentMetaSchema = z.object({ _meta: z.record(z.string(), z.unknown()) });
+const steeringMetaSchema = z.object({ steering: z.literal(true) });
+
+export function acpJoinsSteering(
+  dialect: AcpDialect,
+  agentCapabilities: unknown,
+): boolean {
+  const capabilities = agentMetaSchema.safeParse(agentCapabilities);
+  return (
+    dialect.steerMeta !== undefined &&
+    capabilities.success &&
+    steeringMetaSchema.safeParse(capabilities.data._meta[dialect.steerMeta])
+      .success
+  );
+}
+
+export interface AcpClientRequestOutcome {
+  result: Record<string, unknown>;
+  delegation?: AcpDelegationReport;
+}
+
+export const GENERIC_ACP_DIALECT: AcpDialect = { id: "acp" };
+
+const grokToolMetaSchema = z
+  .object({
+    "x.ai/tool": z
+      .object({
+        name: z.string().optional(),
+        kind: z.string().optional(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+function grokToolIdentity(
+  event: AcpToolCallUpdateEvent,
+): AcpToolIdentity | undefined {
+  const meta = grokToolMetaSchema.safeParse(event["_meta"]);
+  if (!meta.success) {
+    return undefined;
+  }
+  const tool = meta.data["x.ai/tool"];
+  const kind = acpToolKindSchema.safeParse(tool.kind);
+  return {
+    ...(tool.name !== undefined && tool.name.length > 0
+      ? { name: tool.name }
+      : {}),
+    ...(kind.success ? { kind: kind.data } : {}),
+  };
+}
+
+const GROK_SPAWN_SUBAGENT_TOOL = "spawn_subagent";
+const grokSpawnSubagentInputSchema = z
+  .object({
+    description: z.string().optional(),
+    prompt: z.string().optional(),
+    subagent_type: z.string().optional(),
+  })
+  .passthrough();
+
+function grokClassifyToolCall(
+  event: AcpToolCallUpdateEvent,
+): AcpClassifiedToolCall | undefined {
+  if (grokToolIdentity(event)?.name !== GROK_SPAWN_SUBAGENT_TOOL) {
+    return undefined;
+  }
+  const parsed = grokSpawnSubagentInputSchema.safeParse(event.rawInput);
+  const input = parsed.success ? parsed.data : undefined;
+  const label =
+    input?.description ?? input?.prompt ?? event.title ?? "Subagent";
+  const shape: DeltaItemShape = {
+    type: "delegation",
+    childRef: event.toolCallId,
+    label,
+    background: false,
+  };
+  return {
+    item: shape,
+    presentation: delegationPresentation({
+      label,
+      ...(input?.subagent_type === undefined
+        ? {}
+        : { detail: input.subagent_type }),
+    }),
+  };
+}
+
+export const GROK_ACP_DIALECT: AcpDialect = {
+  id: "grok",
+  toolIdentity: grokToolIdentity,
+  classifyToolCall: grokClassifyToolCall,
+};
+
+const CURSOR_TASK_TOOL = "task";
+const cursorTaskRawInputSchema = z
+  .object({ _toolName: z.string().optional() })
+  .passthrough();
+
+const CURSOR_TASK_METHOD = "cursor/task";
+const cursorTaskParamsSchema = z
+  .object({
+    toolCallId: z.string(),
+    description: z.string().optional(),
+    prompt: z.string().optional(),
+    agentId: z.string().optional(),
+    model: z.string().optional(),
+  })
+  .passthrough();
+
+function cursorClassifyToolCall(
+  event: AcpToolCallUpdateEvent,
+): AcpClassifiedToolCall | undefined {
+  const parsed = cursorTaskRawInputSchema.safeParse(event.rawInput);
+  if (!parsed.success || parsed.data._toolName !== CURSOR_TASK_TOOL) {
+    return undefined;
+  }
+  const label = event.title ?? "Subagent task";
+  const shape: DeltaItemShape = {
+    type: "delegation",
+    childRef: event.toolCallId,
+    label,
+    background: false,
+  };
+  return {
+    item: shape,
+    presentation: delegationPresentation({ label }),
+  };
+}
+
+function cursorHandleClientRequest(
+  method: string,
+  params: unknown,
+): AcpClientRequestOutcome | undefined {
+  if (method !== CURSOR_TASK_METHOD) {
+    return undefined;
+  }
+  const parsed = cursorTaskParamsSchema.safeParse(params);
+  if (!parsed.success) {
+    return { result: {} };
+  }
+  const task = parsed.data;
+  const label = task.description ?? task.prompt;
+  if (label === undefined) {
+    return { result: {} };
+  }
+  return {
+    result: {},
+    delegation: {
+      toolCallId: task.toolCallId,
+      childRef: task.agentId ?? task.toolCallId,
+      label,
+      ...(task.model === undefined ? {} : { detail: `model ${task.model}` }),
+    },
+  };
+}
+
+export const CURSOR_ACP_DIALECT: AcpDialect = {
+  id: "cursor",
+  unreachableError: "Failed to initialize session services",
+  classifyToolCall: cursorClassifyToolCall,
+  handleClientRequest: cursorHandleClientRequest,
+  maintenance: CURSOR_ACP_MAINTENANCE,
+  readContextUsage: readCursorSessionContextUsage,
+  contextEstimate: {
+    baseTokens: 19_000,
+    charsPerToken: 3.4,
+    defaultWindowTokens: 300_000,
+  },
+};
+
+const ompBashRawInputSchema = z
+  .object({
+    command: z.string(),
+    async: z.boolean().optional(),
+  })
+  .passthrough();
+
+const ompBashRawOutputSchema = commandRawOutputSchema.extend({
+  content: z.array(
+    z
+      .object({
+        type: z.literal("text"),
+        text: z.string(),
+      })
+      .passthrough(),
+  ),
+  details: z
+    .object({
+      exitCode: z.number().int().optional(),
+      wallTimeMs: z.number().nonnegative().optional(),
+      timedOut: z.boolean().optional(),
+      signal: z.unknown().optional(),
+      async: z.unknown().optional(),
+    })
+    .passthrough(),
+});
+
+function stripOmpTrailingNotice(text: string, notice: string): string {
+  const suffix = `\n\n${notice}`;
+  return text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
+}
+
+function ompCommandResult(
+  event: AcpToolCallUpdateEvent,
+): AcpCommandResult | undefined {
+  if (event.kind !== "execute") {
+    return undefined;
+  }
+  const parsedInput = ompBashRawInputSchema.safeParse(event.rawInput);
+  const parsedOutput = ompBashRawOutputSchema.safeParse(event.rawOutput);
+  if (
+    !parsedInput.success ||
+    parsedInput.data.command.trim().length === 0 ||
+    !parsedOutput.success
+  ) {
+    return undefined;
+  }
+  const rawOutput = parsedOutput.data;
+  const details = rawOutput.details;
+  const hasGenericCommandResult =
+    rawOutput.exitCode !== undefined ||
+    rawOutput.exit_code !== undefined ||
+    rawOutput.stdout !== undefined ||
+    rawOutput.stderr !== undefined ||
+    rawOutput.output_for_prompt !== undefined ||
+    (rawOutput.signal !== undefined && rawOutput.signal !== null) ||
+    rawOutput.timed_out === true;
+  if (
+    parsedInput.data.async === true ||
+    details.async !== undefined ||
+    hasGenericCommandResult
+  ) {
+    return undefined;
+  }
+  if (details.exitCode === undefined && details.wallTimeMs === undefined) {
+    return undefined;
+  }
+
+  let output = rawOutput.content.map((block) => block.text).join("\n");
+  if (details.exitCode !== undefined) {
+    output = stripOmpTrailingNotice(
+      output,
+      `Command exited with code ${String(details.exitCode)}`,
+    );
+  }
+  if (details.wallTimeMs !== undefined) {
+    output = stripOmpTrailingNotice(
+      output,
+      `Wall time: ${(details.wallTimeMs / 1_000).toFixed(2)} seconds`,
+    );
+  }
+
+  const isCompletedForegroundBash =
+    event.status === "completed" &&
+    details.timedOut !== true &&
+    (details.signal === undefined || details.signal === null);
+  const exitCode =
+    details.exitCode ?? (isCompletedForegroundBash ? 0 : undefined);
+  return {
+    ...(exitCode === undefined ? {} : { exitCode }),
+    ...(output.length === 0 ? {} : { output }),
+  };
+}
+
+const OMP_COMPACTION_FAILURE_PATTERN = /\bcompaction failed\b/i;
+const OMP_COMPACTION_NOOP_PATTERN =
+  /\b(?:nothing to compact|already compacted)\b/i;
+const ANTIGRAVITY_COMPACTION_NOOP_PATTERN =
+  /\b(?:nothing to compact|no (?:conversation |prior |previous )?history to compact|no messages to compact)\b/i;
+const ANTIGRAVITY_COMPACTION_FAILURE_PATTERN =
+  /\b(?:not compacted|compaction failed)\b/i;
+
+export function compactionOutcomeForEndTurn(
+  dialect: AcpDialect,
+  agentMessage: string,
+): AcpCompactionOutcome {
+  const text = agentMessage.trim();
+  if (dialect.id === "antigravity" && text.length > 0) {
+    const rest = text.replace(/^\s*⚠?\s*/u, "");
+    if (
+      dialect.limitNotices?.some((notice) => rest.startsWith(notice)) ||
+      ANTIGRAVITY_COMPACTION_FAILURE_PATTERN.test(text)
+    ) {
+      return { status: "failed", error: text };
+    }
+    if (ANTIGRAVITY_COMPACTION_NOOP_PATTERN.test(text)) {
+      return { status: "skipped", detail: text };
+    }
+    return { status: "completed" };
+  }
+  if (dialect.id !== "omp") {
+    return { status: "completed" };
+  }
+  if (!OMP_COMPACTION_FAILURE_PATTERN.test(text)) {
+    return { status: "completed" };
+  }
+  return OMP_COMPACTION_NOOP_PATTERN.test(text)
+    ? { status: "skipped", detail: text }
+    : { status: "failed", error: text };
+}
+
+export const OMP_ACP_DIALECT: AcpDialect = {
+  id: "omp",
+  commandResult: ompCommandResult,
+};
+
+const openCodeCommandRawOutputSchema = z
+  .object({
+    output: z.unknown().optional(),
+    metadata: z
+      .object({
+        exit: z.number().int().nullable().optional(),
+        output: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+function normalizeOpenCodeCommandEvent(
+  event: AcpToolCallUpdateEvent,
+): AcpToolCallUpdateEvent {
+  const parsed = openCodeCommandRawOutputSchema.safeParse(event.rawOutput);
+  if (!parsed.success) {
+    return event;
+  }
+  const rawOutput = parsed.data;
+  const output =
+    typeof rawOutput.output === "string"
+      ? rawOutput.output
+      : rawOutput.metadata?.output;
+  const hasSharedOutput =
+    rawOutput["stdout"] !== undefined ||
+    rawOutput["stderr"] !== undefined ||
+    rawOutput["output_for_prompt"] !== undefined;
+  const hasSharedExitCode =
+    rawOutput["exitCode"] !== undefined || rawOutput["exit_code"] !== undefined;
+  const exitCode = rawOutput.metadata?.exit ?? undefined;
+  if (
+    (output === undefined || hasSharedOutput) &&
+    (exitCode === undefined || hasSharedExitCode)
+  ) {
+    return event;
+  }
+  return {
+    ...event,
+    rawOutput: {
+      ...rawOutput,
+      ...(output === undefined || hasSharedOutput ? {} : { stdout: output }),
+      ...(exitCode === undefined || hasSharedExitCode ? {} : { exitCode }),
+    },
+  };
+}
+
+// Two OpenCode versions sharing one data folder fail on each other's SQLite schema (#858).
+function openCodeStartError(
+  message: string,
+  command: string,
+): string | undefined {
+  const mismatch = /no such column: ?["'`]?[\w.]*["'`]?/u.exec(message)?.[0];
+  return mismatch === undefined
+    ? undefined
+    : `OpenCode's data may have been written by another OpenCode version (${mismatch}). Update or reinstall OpenCode, or remove the older copy if you have two. Cloudroom started ${command}.\n\n${message}`;
+}
+
+export const OPENCODE_ACP_DIALECT: AcpDialect = {
+  id: "opencode",
+  // OpenCode and Kilo keep every session, and `-c` resumes the latest one (#1236). Swapping the `acp` subcommand
+  // keeps a wrapper launch (`npx -y opencode-ai acp`, `node kilo.js acp`) on the same CLI.
+  deleteSessionArgs: (launchArgs, sessionId) => {
+    const acp = launchArgs.lastIndexOf("acp");
+    return acp < 0
+      ? undefined
+      : [...launchArgs.slice(0, acp), "session", "delete", sessionId];
+  },
+  normalizeCommandEvent: normalizeOpenCodeCommandEvent,
+  startError: openCodeStartError,
+};
+
+export const FX_ACP_DIALECT: AcpDialect = {
+  id: "fx",
+  isNotice: (text) =>
+    text.startsWith("[context] ") ||
+    text.startsWith("skill discovery warning: "),
+  // fx reports every model API failure as just "HTTP error" and stop reason "refused".
+  errorMessages: {
+    "HTTP error":
+      "fx's model request failed (HTTP error). On Claude Fable, a known fx bug breaks the session after a turn that read files, and every later message fails. Start a new thread, or use Claude Code for Fable.",
+  },
+  stopReasons: {
+    refused: "refusal",
+    max_output_tokens: "max_tokens",
+    max_model_turns: "max_turn_requests",
+  },
+  steerMeta: "fx",
+  resumeSession: true,
+  systemPromptLimit: 64 * 1024,
+  isBusySession: (message) => message.includes("Session is busy"),
+};
+
+// Kimi ends a turn whose model request failed with a plain end_turn and logs the reason only to itself (#1721).
+export const KIMI_ACP_DIALECT: AcpDialect = {
+  id: "kimi",
+  emptyTurnError:
+    "Kimi Code ended the turn without replying. Kimi does this when its model request fails, such as hitting a plan limit, a network error or a server error. The reason is in Kimi's session log, in the .kimi-code/sessions folder in your home folder.",
+  streamedArgsTitle: "Bash",
+};
+
+// A signed-out `agy acp` answers session/new with "Authentication required", so the picker offers `agy acp --login`.
+export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
+  id: "antigravity",
+  maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
+  prepareLaunch: prepareAntigravityLaunch,
+  defaultReasoningLevel: "high",
+  // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
+  // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
+  limitNotices: ["Individual quota reached", "Third-party quota reached"],
+};
+
+// Agent Zero runs on its own server and reaches the thread's folder only through its `a0` bridge's host tools, which
+// it uses only when told to (ADR 20261116-153548). Core sends Cloud threads the same words (runtime/agent_zero.rs).
+export const AGENT_ZERO_ACP_DIALECT: AcpDialect = {
+  id: "agent-zero",
+  workspaceInstructions: (cwd) =>
+    `You run through the A0 CLI. The user's project folder is ${cwd} on the A0 CLI host. Do all file work and run every command there, with code_execution_remote and text_editor_remote. Never use code_execution_tool or your own server's files for this project.`,
+  cumulativeText: true,
+  steerWaits: true,
+  stopEndsCommands: true,
+  lateTextMs: 500,
+};
+
+const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
+  [CURSOR_ACP_DIALECT.id, CURSOR_ACP_DIALECT],
+  [GROK_ACP_DIALECT.id, GROK_ACP_DIALECT],
+  [FX_ACP_DIALECT.id, FX_ACP_DIALECT],
+  [OMP_ACP_DIALECT.id, OMP_ACP_DIALECT],
+  [OPENCODE_ACP_DIALECT.id, OPENCODE_ACP_DIALECT],
+  [OPENCLAW_ACP_DIALECT.id, OPENCLAW_ACP_DIALECT],
+  [KIMI_ACP_DIALECT.id, KIMI_ACP_DIALECT],
+  [ANTIGRAVITY_ACP_DIALECT.id, ANTIGRAVITY_ACP_DIALECT],
+  [AGENT_ZERO_ACP_DIALECT.id, AGENT_ZERO_ACP_DIALECT],
+]);
+
+const DIALECT_IDS_BY_COMMAND: Readonly<Record<string, string>> = {
+  "cursor-agent": CURSOR_ACP_DIALECT.id,
+  grok: GROK_ACP_DIALECT.id,
+  fx: FX_ACP_DIALECT.id,
+  omp: OMP_ACP_DIALECT.id,
+  opencode: OPENCODE_ACP_DIALECT.id,
+  openclaw: OPENCLAW_ACP_DIALECT.id,
+  kimi: KIMI_ACP_DIALECT.id,
+  agy: ANTIGRAVITY_ACP_DIALECT.id,
+  a0: AGENT_ZERO_ACP_DIALECT.id,
+};
+
+export function resolveAcpDialect(launch: {
+  dialectId?: string | undefined;
+  command: string;
+}): AcpDialect {
+  if (launch.dialectId !== undefined) {
+    return DIALECTS_BY_ID.get(launch.dialectId) ?? GENERIC_ACP_DIALECT;
+  }
+  const byCommand = DIALECT_IDS_BY_COMMAND[basename(launch.command)];
+  return byCommand === undefined
+    ? GENERIC_ACP_DIALECT
+    : (DIALECTS_BY_ID.get(byCommand) ?? GENERIC_ACP_DIALECT);
+}
