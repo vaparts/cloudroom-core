@@ -6,8 +6,10 @@ It tracks upstream and adds what we need on top.
 
 Upstream moved the app here from `davidondrej/cloudroom-gui` (archived since
 GUI v128) and kept its history, so our GUI work was merged in from
-[vaparts/cloudroom-gui](https://github.com/vaparts/cloudroom-gui). That fork
-and [vaparts/skills](https://github.com/vaparts/skills) are no longer synced.
+[vaparts/cloudroom-gui](https://github.com/vaparts/cloudroom-gui), which is no
+longer synced. [davidondrej/skills](https://github.com/davidondrej/skills) is
+still a separate repo; we only triage it (our
+[vaparts/skills](https://github.com/vaparts/skills) is a plain mirror).
 
 ## Rules
 
@@ -34,7 +36,7 @@ A script loop runs `fork/upstream-watch.sh` every two hours. It costs no
 tokens: it fetches, and prints nothing unless upstream has new snapshots and
 no sync PR is open. Then it starts one sync thread with the pending list.
 That thread triages, opens the sync PR, asks the user, and on a yes merges
-and rebuilds.
+and rebuilds. Skills are triaged along with each run.
 
 Upstream publishes squashed snapshots ("Publish GUI vN and core 0.1.N"),
 often daily, plus separate README commits. A snapshot is the unit of review.
@@ -66,9 +68,12 @@ bucket:
   including telemetry (`gui/apps/server/src/services/system/telemetry.ts`).
 - **Noise**: everything else.
 
-For `skills/`, list added or changed skills and say which could be useful to us.
+For skills, list added or changed skills in `skills/` (the skills every
+Cloudroom agent ships with) and in davidondrej/skills (read through `gh api`),
+and say which could be useful to us.
 
-Open one issue per sync run in this repo, titled `Upstream triage YYYY-MM-DD`,
+Open one issue per sync run in vaparts/cloudroom-gui (issues are off in this
+repo), titled `Upstream triage YYYY-MM-DD`,
 labelled `upstream-triage`: one section per area (gui, core, skills), one
 line per change, the snapshot commit for each, and the sync PR below.
 
